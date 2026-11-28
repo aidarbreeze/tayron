@@ -3234,19 +3234,22 @@ export function initSculpt(opts) {
       const lim = 0.6 * R;
       return b > lim ? lim : b < -lim ? -lim : b;
     };
-    /* насколько кожа «кривая» поперёк следа: перепад высот в полосе шириной 2R.
-       На скруглённом ребре/уступе канал радиуса R физически не ложится —
-       тогда честнее не трогать кузов, чем оставить ступеньку по краю. */
-    const spreadAll = [];
-    for (let i = 0; i < M; i++) {
-      const hC = prof[i][2];
-      spreadAll.push(Math.max(dnL[i], dnR[i], hC) - Math.min(dnL[i], dnR[i], hC));
+    /* Диагностика: насколько кожа гуляет поперёк следа. Отказом это больше не
+       является — канал повторяет профиль кожи (bendAt), а настоящий предохранитель
+       один: приёмка checkMesh после сшивки. Мерить полезно: на кузове перепад
+       поперёк следа 0.8…5 мм при ширине 5 мм, это и есть источник «сломанных
+       краёв», если сечение ставить плоско. */
+    if (opts.dbg) {
+      const sp = [];
+      for (let i = 0; i < M; i++) {
+        const p0 = prof[i];
+        sp.push(Math.max(...p0) - Math.min(...p0));
+      }
+      sp.sort((a, b) => a - b);
+      console.log('[cut] кожа поперёк следа: медиана', (sp[sp.length >> 1] / U).toFixed(2),
+        'p90', (sp[Math.floor(sp.length * 0.9)] / U).toFixed(2),
+        'макс', (sp[sp.length - 1] / U).toFixed(2), 'мм при R', (R / U).toFixed(2));
     }
-    const spreadSorted = spreadAll.slice().sort((a, b) => a - b);
-    const spread90 = spreadSorted[Math.floor(spreadSorted.length * 0.9)] || 0;
-    if (opts.dbg) console.log('[cut] перепад кожи поперёк следа p90', (spread90 / U).toFixed(2), 'мм при R', (R / U).toFixed(2));
-    if (spread90 > 1.3 * R)
-      return { ok: false, why: `след идёт по изгибу/кромке: кожа поперёк следа перепадает на ${(spread90 / U).toFixed(1)} мм при радиусе каната ${(R / U).toFixed(1)} мм — проведите канат по ровной панели` };
     /* высота кожи по оси следа — для торцов канала */
     const dn0 = stS.map((s0, i) => prof[i][2]);
     const pL = stS.map((s, i) => addFileVert(atST(s, -R, dnL[i])));

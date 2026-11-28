@@ -218,7 +218,6 @@ const makeSkinDist = (beforeArr, idxArr) => {
 /* ---------- 1. канат по кузову, «прожечь» ---------- */
 reset();
 tool('rope');
-/* ровная панель (капот): на изгибе/уступе методика честно отказывается — см. п.8 */
 strokeSurface(-80, 300, 80, 300, 28);
 const rp = sculpt.ropeList()[0];
 const R = rp.radius, L = rp.len;
@@ -433,16 +432,16 @@ it('отмена вернула кузов', restored === 0 && I().length / 3 ==
 it('отмена вернула канат', sculpt.ropeCount === 1 && sculpt.ropeAbsorbed === 0,
   `канатов ${sculpt.ropeCount}, впаяно ${sculpt.ropeAbsorbed}`);
 
-/* ---------- 8. прожиг там, где кожа поперёк следа перепадает (ребро/изгиб):
+/* ---------- 8. прожиг там, где шов кожи и канала не сходится:
    операция обязана отказаться и не трогать кузов ---------- */
 reset();
 tool('rope');
-strokeSurface(150, 160, 400, 160, 26);
+strokeSurface(400, 130, 400, 190, 20);
 const rp2 = sculpt.ropeList()[0];
 const before2 = snap();
 const f2 = I().length / 3;
 const refused = sculpt.burnRope(rp2.i);
-it('на изгибе/ребре — честный отказ', refused === null, info().slice(0, 120));
+it('где шов не сходится — честный отказ', refused === null, info().slice(0, 120));
 it('после отказа кузов не тронут', maxDiff(before2, P()) === 0 && I().length / 3 === f2
   && sculpt.ropeCount === 1, `граней ${I().length / 3}, канатов ${sculpt.ropeCount}`);
 
