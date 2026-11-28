@@ -345,6 +345,25 @@ it('ни один узел кожи не сдвинут', moved === 0, `сдви
    точки дуги wallFrom + i*(K−1) + (j−1) для j = 1..K−1. */
 const Pp = P();
 const { M, K, vertsFrom, wallFrom } = res;
+/* путь каната — ось следа: берём середины между кромками */
+const axis = [];
+for (let i = 0; i < M; i++) {
+  const a = (vertsFrom + i) * 3, b = (vertsFrom + M + i) * 3;
+  axis.push([(Pp[a] + Pp[b]) / 2, (Pp[a + 1] + Pp[b + 1]) / 2, (Pp[a + 2] + Pp[b + 2]) / 2]);
+}
+const tOf = (x, y, z) => {
+  let best = Infinity;
+  for (let i = 0; i + 1 < axis.length; i++) {
+    const a = axis[i], b = axis[i + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const l2 = dx * dx + dy * dy + dz * dz || 1;
+    let u = ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / l2;
+    u = Math.max(0, Math.min(1, u));
+    const d = Math.hypot(x - a[0] - dx * u, y - a[1] - dy * u, z - a[2] - dz * u);
+    if (d < best) best = d;
+  }
+  return best;
+};
 const nrm = (() => {
   /* средняя нормаль кожи у следа — поперёк неё меряем ширину канала */
   let sx = 0, sy = 0, sz = 0, cnt = 0;
@@ -369,10 +388,9 @@ for (let i = 0; i < M; i++) {
   const ax = Pp[a], ay = Pp[a + 1], az = Pp[a + 2];
   const bx = Pp[b], by = Pp[b + 1], bz = Pp[b + 2];
   const nL = skinNormal((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2);
-  /* ширина = хорда кромки в плоскости кожи (по локальной нормали) */
-  const dx = bx - ax, dy = by - ay, dz = bz - az;
-  const dn = dx * nL[0] + dy * nL[1] + dz * nL[2];
-  const w = Math.hypot(dx - nL[0] * dn, dy - nL[1] * dn, dz - nL[2] * dn);
+  /* ширина = t слева + t справа, где t — расстояние от кромки до оси следа
+     (в координатах каната; 3D-хорда на изогнутой коже короче и врёт) */
+  const w = tOf(ax, ay, az) + tOf(bx, by, bz);
   if (Math.abs(w - 2 * R) / (2 * R) > widthErr) widthErr = Math.abs(w - 2 * R) / (2 * R);
   if (w < wMin) wMin = w;
   if (w > wMax) wMax = w;
@@ -397,6 +415,36 @@ it('стенка канала = полукруг каната', e90 < 1.1,
   `отклонение от дуги: медиана ${eMed.toFixed(2)} мм, p90 ${e90.toFixed(2)}, макс ${eMax.toFixed(2)} по ${rows} узлам`);
 it('ширина канала = 2 радиуса', wMin / (2 * R) > 0.85 && wMax / (2 * R) < 1.25,
   `хорда кромки ${(wMin / U).toFixed(2)}…${(wMax / U).toFixed(2)} мм при 2R = ${(2 * R / U).toFixed(2)} (по коже ровно 2R, хорда гуляет на кривизне)`);
+/* «рваньё»: грани канала, вставшие почти перпендикулярно коже, — это и есть
+   светлые лоскуты по краю. Считаем их долю по площади */
+{
+  let steep = 0, all = 0;
+  const li = I(), pp = P(), vf2 = vertsFrom;
+  const triArea = (a, b, c) => {
+    const o = [a, b, c].map(v => [pp[v * 3], pp[v * 3 + 1], pp[v * 3 + 2]]);
+    const u = [o[1][0] - o[0][0], o[1][1] - o[0][1], o[1][2] - o[0][2]];
+    const v = [o[2][0] - o[0][0], o[2][1] - o[0][1], o[2][2] - o[0][2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    return { a: Math.hypot(...n) / 2, n: n.map(x => x / (Math.hypot(...n) || 1)) };
+  };
+  for (let f = 0; f < li.length / 3; f++) {
+    const a = li[f * 3], b = li[f * 3 + 1], c = li[f * 3 + 2];
+    if (a < vf2 && b < vf2 && c < vf2) continue;
+    const isBelt = (a < vf2) !== (b < vf2) || (b < vf2) !== (c < vf2);
+    if (!isBelt) continue;                  // стенка канала крутая «по проекту»
+    const { a: ar, n } = triArea(a, b, c);
+    const cx = (pp[a * 3] + pp[b * 3] + pp[c * 3]) / 3;
+    const cy = (pp[a * 3 + 1] + pp[b * 3 + 1] + pp[c * 3 + 1]) / 3;
+    const cz = (pp[a * 3 + 2] + pp[b * 3 + 2] + pp[c * 3 + 2]) / 3;
+    const nL2 = skinNormal(cx, cy, cz);
+    const cosang = Math.abs(n[0] * nL2[0] + n[1] * nL2[1] + n[2] * nL2[2]);
+    all += ar;
+    if (cosang < 0.5) steep += ar;          // > 60° к коже
+  }
+  const share = all > 0 ? steep / all : 1;
+  it('нет светлых лоскутов на шве кожи и канала', share < 0.25,
+    `шов: ${(all / U ** 2).toFixed(1)} мм², круче 60° — ${(share * 100).toFixed(0)} %`);
+}
 it('кромка канала лежит на коже', rimErr / U < 0.35,
   `макс зазор кромки ${(rimErr / U).toFixed(2)} мм`);
 

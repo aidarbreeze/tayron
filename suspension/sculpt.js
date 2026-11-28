@@ -3094,7 +3094,22 @@ export function initSculpt(opts) {
     const nRight = sideOf.filter(q => q.side > 0 && q.s > 0.2 * R && q.s < L - 0.2 * R).length;
     const M = Math.min(240, Math.max(10, Math.round((nLeft + nRight) / 2)));
     const vertsFrom = count;                      // с этого узла начинаются грани каната
-    const J = 6;                                  // долей по торцевой хорде
+    const J = 8;                                  // долей по торцевой хорде (= K: торец сшивается 1:1)
+    /* Поперечное положение кромки канала берём У ПЕТЛИ КОЖИ, а не строго ±R:
+       дырка в коже зубчатая (шаг сетки 2–3 мм), и если кромка стоит на ±R,
+       лента между ними выходит шириной 1–2.5 мм и торчит светлыми лоскутами
+       («рваный край»). Держим её в полосе ±10 % от R. */
+    const ringL = [], ringR = [];
+    for (const v of ring) {
+      const q = P(v);
+      if (q.s > 0.05 * R && q.s < L - 0.05 * R) (q.side < 0 ? ringL : ringR).push([q.s, q.t]);
+    }
+    const ringT = (list, s0) => {
+      let sum = 0, cnt = 0;
+      for (const q of list) if (Math.abs(q[0] - s0) <= 1.2 * R) { sum += q[1]; cnt++; }
+      const v = cnt ? sum / cnt : R;
+      return Math.min(1.1 * R, Math.max(0.9 * R, v));
+    };
     const stS = [];
     for (let i = 0; i < M; i++) stS.push((L * i) / (M - 1));
     /* высота кожи над плоскостью пути: путь висит над кожей на десятые доли
@@ -3252,15 +3267,18 @@ export function initSculpt(opts) {
     }
     /* высота кожи по оси следа — для торцов канала */
     const dn0 = stS.map((s0, i) => prof[i][2]);
-    const pL = stS.map((s, i) => addFileVert(atST(s, -R, dnL[i])));
-    const pR = stS.map((s, i) => addFileVert(atST(s, R, dnR[i])));
+    const tL = stS.map(s0 => ringT(ringL, s0));
+    const tR = stS.map(s0 => ringT(ringR, s0));
+    const pL = stS.map((s, i) => addFileVert(atST(s, -tL[i], dnL[i])));
+    const pR = stS.map((s, i) => addFileVert(atST(s, tR[i], dnR[i])));
     /* торцевые хорды: концы — те же узлы, что и у бортов канала, иначе на
        углах получаются два совпадающих узла и сетка там рвётся */
     const chA = [pL[0]], chB = [pL[M - 1]];
     for (let j = 1; j < J; j++) {
-      const t = -R + (2 * R * j) / J;
-      chA.push(addFileVert(atST(0, t, dn0[0])));
-      chB.push(addFileVert(atST(L, t, dn0[M - 1])));
+      const k = (1 - Math.cos(Math.PI * j / J)) / 2;
+      chA.push(addFileVert(atST(0, -tL[0] + (tR[0] + tL[0]) * k, dnL[0] + (dnR[0] - dnL[0]) * k)));
+      chB.push(addFileVert(atST(L, -tL[M - 1] + (tR[M - 1] + tL[M - 1]) * k,
+        dnL[M - 1] + (dnR[M - 1] - dnL[M - 1]) * k)));
     }
     chA.push(pR[0]);
     chB.push(pR[M - 1]);
@@ -3325,7 +3343,7 @@ export function initSculpt(opts) {
       const paR = [src[pR[i] * 3], src[pR[i] * 3 + 1], src[pR[i] * 3 + 2]];
       const sg = segAt(stS[i]);
       const n = nmAt(sg.i, sg.u);
-      const row = [pL[i]], lat = [-R];
+      const row = [pL[i]], lat = [-tL[i]];
       for (let j = 1; j < K; j++) {
         const th = (Math.PI * j) / K;
         const lam = (1 - Math.cos(th)) / 2;
@@ -3341,7 +3359,7 @@ export function initSculpt(opts) {
         lat.push(-R * Math.cos(th));
       }
       row.push(pR[i]);
-      lat.push(R);
+      lat.push(tR[i]);
       rings.push(row); ringLat.push(lat);
     }
     const wallTo = count;
@@ -3370,8 +3388,11 @@ export function initSculpt(opts) {
     };
     {
       const chALat = [], chBLat = [];
-      for (let j = 0; j <= J; j++) chALat.push(-R + (2 * R * j) / J);
-      chBLat.push(...chALat);
+      for (let j = 0; j <= J; j++) {
+        const k = (1 - Math.cos(Math.PI * j / J)) / 2;
+        chALat.push(-tL[0] + (tR[0] + tL[0]) * k);
+        chBLat.push(-tL[M - 1] + (tR[M - 1] + tL[M - 1]) * k);
+      }
       /* торцевой ряд идёт слева направо: у s = 0 это rings[0], у s = L — последний */
       capFill(chA, chALat, rings[0], ringLat[0]);
       capFill(chB, chBLat, rings[M - 1], ringLat[M - 1]);
