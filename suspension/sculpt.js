@@ -3099,41 +3099,156 @@ export function initSculpt(opts) {
     for (let i = 0; i < M; i++) stS.push((L * i) / (M - 1));
     /* высота кожи над плоскостью пути: путь висит над кожей на десятые доли
        миллиметра, и канал надо резать от КОЖИ, а не от плоскости пути */
-    /* высоту кожи берём у ближайшего узла кромки ОТДЕЛЬНО с каждого борта: на
-       уступе панели левый и правый борт стоят на разной высоте, и среднее дало
-       бы воронку в 11 мм (ловилось стендом) */
-    const ringDn = ring.map(v => P(v).dn);
-    const medAll = (() => {
-      const a = ringDn.slice().sort((x, y) => x - y);
-      const m = a.length >> 1;
-      return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
-    })();
-    const medAt = (s0, rad) => {
-      const a = [];
-      for (const v of ring) { const q = P(v); if (Math.abs(q.s - s0) <= rad) a.push(q.dn); }
-      if (a.length < 3) return medAll;
-      a.sort((x, y) => x - y);
-      const m = a.length >> 1;
-      return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
-    };
-    /* высота кожи вдоль следа: медиана в окне 2R + сглаживание. На уступе
-       панели окно видит два уровня, медиана берёт преобладающий — воронок нет */
-    const lim = 1.5 * R;
-    let dnS = stS.map(s => {
-      const m = medAt(s, 2 * R);
-      return Math.max(medAll - lim, Math.min(medAll + lim, m));
-    });
-    for (let it = 0; it < 2; it++) {
-      dnS = dnS.map((v, i) => {
-        const a = dnS[Math.max(0, i - 1)], b = dnS[Math.min(dnS.length - 1, i + 1)];
-        return (a + 2 * v + b) / 4;
-      });
+    /* ---- настоящая кожа над точкой (s, ±R): луч по нормали в ИСХОДНЫЙ меш.
+       Без этого кромка канала висит на ±1.5 мм от кожи (мерил: медиана 0.84 мм
+       до ближайшего узла кожи), и грани канала вылезают гребнем наружу. ---- */
+    const oPos = Float32Array.from(src.subarray(0, count * 3));
+    const oIdx = Int32Array.from(liveIndex);
+    const gcell = 3 * R;
+    const grid = new Map();
+    for (let f = 0; f < oIdx.length; f += 3) {
+      const a = oIdx[f] * 3, b = oIdx[f + 1] * 3, c = oIdx[f + 2] * 3;
+      const x0 = Math.floor(Math.min(oPos[a], oPos[b], oPos[c]) / gcell);
+      const x1 = Math.floor(Math.max(oPos[a], oPos[b], oPos[c]) / gcell);
+      const y0 = Math.floor(Math.min(oPos[a + 1], oPos[b + 1], oPos[c + 1]) / gcell);
+      const y1 = Math.floor(Math.max(oPos[a + 1], oPos[b + 1], oPos[c + 1]) / gcell);
+      const z0 = Math.floor(Math.min(oPos[a + 2], oPos[b + 2], oPos[c + 2]) / gcell);
+      const z1 = Math.floor(Math.max(oPos[a + 2], oPos[b + 2], oPos[c + 2]) / gcell);
+      for (let ix = x0; ix <= x1; ix++)
+        for (let iy = y0; iy <= y1; iy++)
+          for (let iz = z0; iz <= z1; iz++) {
+            const k = ix + ',' + iy + ',' + iz;
+            let arr = grid.get(k);
+            if (!arr) grid.set(k, arr = []);
+            arr.push(f);
+          }
     }
-    const peak = Math.max(...dnS) - Math.min(...dnS);
-    if (peak > 1.2 * R)
-      return { ok: false, why: `след идёт по уступу панели (кожа под ним скачет на ${(peak / U).toFixed(1)} мм) — проведите канат по ровному месту` };
-    const dnL = dnS, dnR = dnS;
-    const dn0 = dnS;
+    /* высота кожи (по нормали пути) в точке (s, ±R); null — не попали */
+    const skinHeight = (s, tSign) => {
+      const base = atST(s, tSign * R, 0);
+      const sg = segAt(s);
+      const n0 = nmAt(sg.i, sg.u);
+      const span = 3 * R;
+      let best = null;
+      const seen = new Set();
+      const steps = Math.ceil((2 * span) / (0.5 * R));
+      for (let k = 0; k <= steps; k++) {
+        const h0 = span - (2 * span * k) / steps;
+        const px = base[0] + n0[0] * h0, py = base[1] + n0[1] * h0, pz = base[2] + n0[2] * h0;
+        const key = Math.floor(px / gcell) + ',' + Math.floor(py / gcell) + ',' + Math.floor(pz / gcell);
+        const arr = grid.get(key);
+        if (!arr) continue;
+        for (const f of arr) {
+          if (seen.has(f)) continue;
+          seen.add(f);
+          const a = oIdx[f] * 3, b = oIdx[f + 1] * 3, c = oIdx[f + 2] * 3;
+          const e1x = oPos[b] - oPos[a], e1y = oPos[b + 1] - oPos[a + 1], e1z = oPos[b + 2] - oPos[a + 2];
+          const e2x = oPos[c] - oPos[a], e2y = oPos[c + 1] - oPos[a + 1], e2z = oPos[c + 2] - oPos[a + 2];
+          const dx = -n0[0], dy = -n0[1], dz = -n0[2];
+          const pvx = dy * e2z - dz * e2y, pvy = dz * e2x - dx * e2z, pvz = dx * e2y - dy * e2x;
+          const det = e1x * pvx + e1y * pvy + e1z * pvz;
+          if (Math.abs(det) < 1e-12) continue;
+          const inv = 1 / det;
+          const tvx = base[0] - oPos[a], tvy = base[1] - oPos[a + 1], tvz = base[2] - oPos[a + 2];
+          const uu = (tvx * pvx + tvy * pvy + tvz * pvz) * inv;
+          if (uu < -1e-6 || uu > 1 + 1e-6) continue;
+          const qvx = tvy * e1z - tvz * e1y, qvy = tvz * e1x - tvx * e1z, qvz = tvx * e1y - tvy * e1x;
+          const vv = (dx * qvx + dy * qvy + dz * qvz) * inv;
+          if (vv < -1e-6 || uu + vv > 1 + 1e-6) continue;
+          const tt = (e2x * qvx + e2y * qvy + e2z * qvz) * inv;   // вдоль −n от base
+          if (Math.abs(tt) > span) continue;
+          if (best === null || Math.abs(tt) < Math.abs(best)) best = tt;   // ближайшая к base
+        }
+      }
+      return best === null ? null : -best;      // высота по n (вниз от base — минус)
+    };
+
+    /* высота кожи вдоль следа — ОТ САМОЙ КОЖИ: берём узлы кромки отдельно по
+       бортам, сортируем по s и интерполируем. Раньше бралась медиана в окне 2R,
+       и там, где кожа под следом гуляет по высоте, кромка канала уходила на
+       миллиметр над кожей — грани канала вылезали наружу (видно на рендере). */
+    const sideList = (sgn) => ring
+      .map(v => P(v))
+      .filter(q => (q.side > 0 ? 1 : -1) === sgn)
+      .map(q => [q.s, q.dn])
+      .sort((x, y) => x[0] - y[0]);
+    const leftL = sideList(-1), rightL = sideList(1);
+    const interpDn = (list, s0, fb) => {
+      if (!list.length) return fb;
+      if (list.length === 1) return list[0][1];
+      if (s0 <= list[0][0]) return list[0][1];
+      const last = list[list.length - 1];
+      if (s0 >= last[0]) return last[1];
+      let lo = 0, hi = list.length - 1;
+      while (hi - lo > 1) { const m = (lo + hi) >> 1; if (list[m][0] <= s0) lo = m; else hi = m; }
+      const k = (s0 - list[lo][0]) / ((list[hi][0] - list[lo][0]) || 1);
+      return list[lo][1] + (list[hi][1] - list[lo][1]) * k;
+    };
+    const fallbackDn = (() => {
+      const a2 = ring.map(v => P(v).dn).sort((x, y) => x - y);
+      const m2 = a2.length >> 1;
+      return a2.length % 2 ? a2[m2] : (a2[m2 - 1] + a2[m2]) / 2;
+    })();
+    /* кромка канала — на настоящей коже: высота из луча, интерполяция по
+       кромке только как запасной вариант, если луч не попал */
+    let rays = 0, hits = 0, far = 0;
+    const rimH = (s0, sgn, list) => {
+      const h = skinHeight(s0, sgn); rays++;
+      const fb = interpDn(list, s0, fallbackDn);
+      if (h === null) return fb;
+      /* луч попал в другой слой панели (дальше 1.6R от плоскости пути) —
+         это не кожа под канатом, берём интерполяцию по настоящей кромке */
+      if (Math.abs(h) > 1.6 * R) { far++; return fb; }
+      hits++; return h;
+    };
+    const dnL = stS.map(s0 => rimH(s0, -1, leftL));
+    const dnR = stS.map(s0 => rimH(s0, 1, rightL));
+    if (opts.dbg) console.log('[cut] луч по коже: попаданий', hits, 'из', rays, '(в чужой слой', far, ')');
+    /* профиль кожи поперёк следа: 5 высот на станцию. Канал должен повторять
+       изгиб кожи, иначе на выпуклом/вогнутом месте получается ступенька
+       между кожей и кромкой канала (мерил: до 1.2 мм). */
+    const profT = [-1, -0.5, 0, 0.5, 1];
+    /* высота кожи в полосе: если луч попал в другой слой панели (дальше 1.6R),
+       берём интерполяцию по настоящим узлам кромки — иначе «перепад» считался
+       бы по внутренней панели, а не по наружной */
+    const skinNear = (s0, tSign, fb) => {
+      const h = skinHeight(s0, tSign);
+      if (h === null || Math.abs(h) > 1.6 * R) return fb;
+      return h;
+    };
+    const prof = stS.map((s0, i) => profT.map((f, k) => {
+      if (k === 0) return dnL[i];
+      if (k === 4) return dnR[i];
+      const fb = interpDn(f < 0 ? leftL : rightL, s0, fallbackDn);
+      return skinNear(s0, f, fb);
+    }));
+    const bendAt = (i, lam) => {
+      const p0 = prof[i];
+      const lin = p0[0] + (p0[4] - p0[0]) * lam;
+      const x = lam * 4;
+      const k = Math.min(3, Math.floor(x));
+      const f = x - k;
+      /* поправку на изгиб кожи ограничиваем: если луч попал в чужой рельеф,
+         дно канала не должно проваливаться глубже R ± 0.6R */
+      const b = (p0[k] + (p0[k + 1] - p0[k]) * f) - lin;
+      const lim = 0.6 * R;
+      return b > lim ? lim : b < -lim ? -lim : b;
+    };
+    /* насколько кожа «кривая» поперёк следа: перепад высот в полосе шириной 2R.
+       На скруглённом ребре/уступе канал радиуса R физически не ложится —
+       тогда честнее не трогать кузов, чем оставить ступеньку по краю. */
+    const spreadAll = [];
+    for (let i = 0; i < M; i++) {
+      const hC = prof[i][2];
+      spreadAll.push(Math.max(dnL[i], dnR[i], hC) - Math.min(dnL[i], dnR[i], hC));
+    }
+    const spreadSorted = spreadAll.slice().sort((a, b) => a - b);
+    const spread90 = spreadSorted[Math.floor(spreadSorted.length * 0.9)] || 0;
+    if (opts.dbg) console.log('[cut] перепад кожи поперёк следа p90', (spread90 / U).toFixed(2), 'мм при R', (R / U).toFixed(2));
+    if (spread90 > 1.3 * R)
+      return { ok: false, why: `след идёт по изгибу/кромке: кожа поперёк следа перепадает на ${(spread90 / U).toFixed(1)} мм при радиусе каната ${(R / U).toFixed(1)} мм — проведите канат по ровной панели` };
+    /* высота кожи по оси следа — для торцов канала */
+    const dn0 = stS.map((s0, i) => prof[i][2]);
     const pL = stS.map((s, i) => addFileVert(atST(s, -R, dnL[i])));
     const pR = stS.map((s, i) => addFileVert(atST(s, R, dnR[i])));
     /* торцевые хорды: концы — те же узлы, что и у бортов канала, иначе на
@@ -3212,9 +3327,10 @@ export function initSculpt(opts) {
         const th = (Math.PI * j) / K;
         const lam = (1 - Math.cos(th)) / 2;
         const drop = R * Math.sin(th);
-        /* хорда pL—pR уже лежит на коже: высоту кожи второй раз не добавляем,
-           иначе дно канала уходит на R+1.3 мм (ловил стенд: 3.83 вместо 2.50) */
-        const hh = -drop;                                    // от кожи вниз
+        /* хорда pL—pR лежит на коже; добавляем только изгиб кожи между
+           бортами (bend) и опускаем дугу на R·sinθ — так канал повторяет
+           рельеф и не даёт ступеньки по краю */
+        const hh = bendAt(i, lam) - drop;                    // от кожи вниз
         const px2 = paL[0] + (paR[0] - paL[0]) * lam + n[0] * hh;
         const py2 = paL[1] + (paR[1] - paL[1]) * lam + n[1] * hh;
         const pz2 = paL[2] + (paR[2] - paL[2]) * lam + n[2] * hh;

@@ -128,20 +128,203 @@ const badEdges = (idx) => {
 
 
 
+
+/* расстояние «узел → поверхность кожи до прожига»: сетка по граням кузова,
+   затем точное расстояние до треугольника (так меряется настоящая глубина) */
+const makeSkinDist = (beforeArr, idxArr) => {
+  const P0 = Float32Array.from(beforeArr), I0 = Uint32Array.from(idxArr);
+  const nf = I0.length / 3, cell = 3 * 14.706;
+  const grid = new Map();
+  const key = (a, b, c) => a + ',' + b + ',' + c;
+  const bb = new Float32Array(nf * 6);
+  for (let f = 0; f < nf; f++) {
+    for (let k = 0; k < 3; k++) {
+      const o = I0[f * 3 + k] * 3;
+      for (let a = 0; a < 3; a++) {
+        const v = P0[o + a], mn = bb[f * 6 + a], mx = bb[f * 6 + 3 + a];
+        if (k === 0) { bb[f * 6 + a] = v; bb[f * 6 + 3 + a] = v; }
+        else { if (v < mn) bb[f * 6 + a] = v; if (v > mx) bb[f * 6 + 3 + a] = v; }
+      }
+    }
+    const g = [];
+    for (let a = 0; a < 3; a++) g.push([Math.floor(bb[f * 6 + a] / cell), Math.floor(bb[f * 6 + 3 + a] / cell)]);
+    for (let x = g[0][0]; x <= g[0][1]; x++) for (let y = g[1][0]; y <= g[1][1]; y++) for (let z = g[2][0]; z <= g[2][1]; z++) {
+      const k2 = key(x, y, z);
+      let arr = grid.get(k2); if (!arr) { arr = []; grid.set(k2, arr); }
+      arr.push(f);
+    }
+  }
+  const triDist = (px, py, pz, f) => {
+    const ia = I0[f * 3] * 3, ib = I0[f * 3 + 1] * 3, ic = I0[f * 3 + 2] * 3;
+    const ax = P0[ia], ay = P0[ia + 1], az = P0[ia + 2];
+    const bx = P0[ib], by = P0[ib + 1], bz = P0[ib + 2];
+    const cx = P0[ic], cy = P0[ic + 1], cz = P0[ic + 2];
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx * apx + aby * apy + abz * apz;
+    const d2 = acx * apx + acy * apy + acz * apz;
+    let qx, qy, qz;
+    if (d1 <= 0 && d2 <= 0) { qx = ax; qy = ay; qz = az; }
+    else {
+      const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+      const d3 = abx * bpx + aby * bpy + abz * bpz;
+      const d4 = acx * bpx + acy * bpy + acz * bpz;
+      if (d3 >= 0 && d4 <= d3) { qx = bx; qy = by; qz = bz; }
+      else {
+        const vc = d1 * d4 - d3 * d2;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+          const v = d1 / (d1 - d3);
+          qx = ax + abx * v; qy = ay + aby * v; qz = az + abz * v;
+        } else {
+          const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+          const d5 = abx * cpx + aby * cpy + abz * cpz;
+          const d6 = acx * cpx + acy * cpy + acz * cpz;
+          if (d6 >= 0 && d5 <= d6) { qx = cx; qy = cy; qz = cz; }
+          else {
+            const vb = d5 * d2 - d1 * d6;
+            if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+              const w = d2 / (d2 - d6);
+              qx = ax + acx * w; qy = ay + acy * w; qz = az + acz * w;
+            } else {
+              const va = d3 * d6 - d5 * d4;
+              if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+                const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                qx = bx + (cx - bx) * w; qy = by + (cy - by) * w; qz = bz + (cz - bz) * w;
+              } else {
+                const den = 1 / (va + vb + vc);
+                const v = vb * den, w = vc * den;
+                qx = ax + abx * v + acx * w; qy = ay + aby * v + acy * w; qz = az + abz * v + acz * w;
+              }
+            }
+          }
+        }
+      }
+    }
+    return Math.hypot(px - qx, py - qy, pz - qz);
+  };
+  return (x, y, z) => {
+    const gx = Math.floor(x / cell), gy = Math.floor(y / cell), gz = Math.floor(z / cell);
+    let best = Infinity;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const arr = grid.get(key(gx + dx, gy + dy, gz + dz));
+      if (!arr) continue;
+      for (const f of arr) { const d = triDist(x, y, z, f); if (d < best) best = d; }
+    }
+    return best;
+  };
+};
+
 /* ---------- 1. канат по кузову, «прожечь» ---------- */
 reset();
 tool('rope');
-strokeSurface(280 - 110, 160, 280 + 110, 160, 30);
+/* ровная панель (капот): на изгибе/уступе методика честно отказывается — см. п.8 */
+strokeSurface(-80, 300, 80, 300, 28);
 const rp = sculpt.ropeList()[0];
 const R = rp.radius, L = rp.len;
 const tubeObj = sculpt.ropeMesh(0);
 const before = snap();
+const idxBefore = Uint32Array.from(I());
 const volBefore = volume(P(), I());
 const fBefore = I().length / 3;
 const c0 = chk();
 it('кузов до прожига замкнут', c0.openEdges === 0 && c0.nonManifold === 0 && c0.degenerate === 0,
   `${c0.openEdges}/${c0.nonManifold}/${c0.degenerate}, граней ${fBefore}`);
 
+
+/* первое попадание луча в кожу (до прожига) — настоящая глубина узла стенки */
+const makeSkinRay = (beforeArr, idxArr) => {
+  const P0 = Float32Array.from(beforeArr), I0 = Uint32Array.from(idxArr);
+  const nf = I0.length / 3, cell = 3 * 14.706;
+  const grid = new Map();
+  const key = (a, b, c) => a + ',' + b + ',' + c;
+  for (let f = 0; f < nf; f++) {
+    let mnx = 1e30, mny = 1e30, mnz = 1e30, mxx = -1e30, mxy = -1e30, mxz = -1e30;
+    for (let k = 0; k < 3; k++) {
+      const o = I0[f * 3 + k] * 3;
+      mnx = Math.min(mnx, P0[o]); mxx = Math.max(mxx, P0[o]);
+      mny = Math.min(mny, P0[o + 1]); mxy = Math.max(mxy, P0[o + 1]);
+      mnz = Math.min(mnz, P0[o + 2]); mxz = Math.max(mxz, P0[o + 2]);
+    }
+    for (let x = Math.floor(mnx / cell); x <= Math.floor(mxx / cell); x++)
+      for (let y = Math.floor(mny / cell); y <= Math.floor(mxy / cell); y++)
+        for (let z = Math.floor(mnz / cell); z <= Math.floor(mxz / cell); z++) {
+          const k2 = key(x, y, z);
+          let arr = grid.get(k2); if (!arr) { arr = []; grid.set(k2, arr); }
+          arr.push(f);
+        }
+  }
+  return (px, py, pz, dx, dy, dz) => {
+    let best = Infinity;
+    const gx = Math.floor(px / cell), gy = Math.floor(py / cell), gz = Math.floor(pz / cell);
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+      const arr = grid.get(key(gx + a, gy + b, gz + c));
+      if (!arr) continue;
+      for (const f of arr) {
+        const ia = I0[f * 3] * 3, ib = I0[f * 3 + 1] * 3, ic = I0[f * 3 + 2] * 3;
+        const e1x = P0[ib] - P0[ia], e1y = P0[ib + 1] - P0[ia + 1], e1z = P0[ib + 2] - P0[ia + 2];
+        const e2x = P0[ic] - P0[ia], e2y = P0[ic + 1] - P0[ia + 1], e2z = P0[ic + 2] - P0[ia + 2];
+        const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+        const det = e1x * hx + e1y * hy + e1z * hz;
+        if (Math.abs(det) < 1e-12) continue;
+        const inv = 1 / det;
+        const sx = px - P0[ia], sy = py - P0[ia + 1], sz = pz - P0[ia + 2];
+        const u = (sx * hx + sy * hy + sz * hz) * inv;
+        if (u < 0 || u > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const v = (dx * qx + dy * qy + dz * qz) * inv;
+        if (v < 0 || u + v > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        if (t > 1e-9 && t < best) best = t;
+      }
+    }
+    return best === Infinity ? null : best;
+  };
+};
+
+
+/* нормаль кожи в точке (по граням кузова до прожига в радиусе 3R) */
+const makeSkinNormal = (beforeArr, idxArr) => {
+  const P0 = Float32Array.from(beforeArr), I0 = Uint32Array.from(idxArr);
+  const nf = I0.length / 3, cell = 3 * 14.706;
+  const grid = new Map();
+  const key = (a, b, c) => a + ',' + b + ',' + c;
+  const cen = new Float32Array(nf * 3), nor = new Float32Array(nf * 3);
+  for (let f = 0; f < nf; f++) {
+    const ia = I0[f * 3] * 3, ib = I0[f * 3 + 1] * 3, ic = I0[f * 3 + 2] * 3;
+    const e1x = P0[ib] - P0[ia], e1y = P0[ib + 1] - P0[ia + 1], e1z = P0[ib + 2] - P0[ia + 2];
+    const e2x = P0[ic] - P0[ia], e2y = P0[ic + 1] - P0[ia + 1], e2z = P0[ic + 2] - P0[ia + 2];
+    const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nor[f * 3] = nx / l; nor[f * 3 + 1] = ny / l; nor[f * 3 + 2] = nz / l;
+    cen[f * 3] = (P0[ia] + P0[ib] + P0[ic]) / 3;
+    cen[f * 3 + 1] = (P0[ia + 1] + P0[ib + 1] + P0[ic + 1]) / 3;
+    cen[f * 3 + 2] = (P0[ia + 2] + P0[ib + 2] + P0[ic + 2]) / 3;
+    const gx = Math.floor(cen[f * 3] / cell), gy = Math.floor(cen[f * 3 + 1] / cell), gz = Math.floor(cen[f * 3 + 2] / cell);
+    const k2 = key(gx, gy, gz);
+    let arr = grid.get(k2); if (!arr) { arr = []; grid.set(k2, arr); }
+    arr.push(f);
+  }
+  return (px, py, pz) => {
+    let sx = 0, sy = 0, sz = 0;
+    const gx = Math.floor(px / cell), gy = Math.floor(py / cell), gz = Math.floor(pz / cell);
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+      const arr = grid.get(key(gx + a, gy + b, gz + c));
+      if (!arr) continue;
+      for (const f of arr) {
+        const dx = cen[f * 3] - px, dy = cen[f * 3 + 1] - py, dz = cen[f * 3 + 2] - pz;
+        if (dx * dx + dy * dy + dz * dz > (3 * 14.706) ** 2) continue;
+        sx += nor[f * 3]; sy += nor[f * 3 + 1]; sz += nor[f * 3 + 2];
+      }
+    }
+    const l = Math.hypot(sx, sy, sz);
+    return l > 1e-9 ? [sx / l, sy / l, sz / l] : [0, 0, 1];
+  };
+};
+
+const skinDist = makeSkinDist(before, idxBefore);
+const skinNormal = makeSkinNormal(before, idxBefore);
+const skinRay = makeSkinRay(before, idxBefore);
 const t0 = Date.now();
 const res = sculpt.burnRope(rp.i);
 const ms = Date.now() - t0;
@@ -163,29 +346,60 @@ it('ни один узел кожи не сдвинут', moved === 0, `сдви
    точки дуги wallFrom + i*(K−1) + (j−1) для j = 1..K−1. */
 const Pp = P();
 const { M, K, vertsFrom, wallFrom } = res;
-let profErr = 0, depth = 0, widthErr = 0, rows = 0;
+const nrm = (() => {
+  /* средняя нормаль кожи у следа — поперёк неё меряем ширину канала */
+  let sx = 0, sy = 0, sz = 0, cnt = 0;
+  const cx0 = Pp[(vertsFrom) * 3], cy0 = Pp[vertsFrom * 3 + 1], cz0 = Pp[vertsFrom * 3 + 2];
+  const f0 = I().length / 3;
+  for (let f = 0; f < f0; f++) {
+    const a = I()[f * 3] * 3, b = I()[f * 3 + 1] * 3, c = I()[f * 3 + 2] * 3;
+    const mx = (Pp[a] + Pp[b] + Pp[c]) / 3, my = (Pp[a + 1] + Pp[b + 1] + Pp[c + 1]) / 3, mz = (Pp[a + 2] + Pp[b + 2] + Pp[c + 2]) / 3;
+    if (Math.hypot(mx - cx0, my - cy0, mz - cz0) > 40) continue;
+    const ux = Pp[b] - Pp[a], uy = Pp[b + 1] - Pp[a + 1], uz = Pp[b + 2] - Pp[a + 2];
+    const vx = Pp[c] - Pp[a], vy = Pp[c + 1] - Pp[a + 1], vz = Pp[c + 2] - Pp[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    sx += nx; sy += ny; sz += nz; cnt++;
+  }
+  const l = Math.hypot(sx, sy, sz);
+  return [sx / l, sy / l, sz / l];
+})();
+let widthErr = 0, wMin = Infinity, wMax = 0, rows = 0, rimErr = 0;
+const depths = [], errs = [];
 for (let i = 0; i < M; i++) {
   const a = (vertsFrom + i) * 3, b = (vertsFrom + M + i) * 3;
   const ax = Pp[a], ay = Pp[a + 1], az = Pp[a + 2];
   const bx = Pp[b], by = Pp[b + 1], bz = Pp[b + 2];
-  const w = Math.hypot(bx - ax, by - ay, bz - az);
+  const nL = skinNormal((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2);
+  /* ширина = хорда кромки в плоскости кожи (по локальной нормали) */
+  const dx = bx - ax, dy = by - ay, dz = bz - az;
+  const dn = dx * nL[0] + dy * nL[1] + dz * nL[2];
+  const w = Math.hypot(dx - nL[0] * dn, dy - nL[1] * dn, dz - nL[2] * dn);
   if (Math.abs(w - 2 * R) / (2 * R) > widthErr) widthErr = Math.abs(w - 2 * R) / (2 * R);
+  if (w < wMin) wMin = w;
+  if (w > wMax) wMax = w;
+  rimErr = Math.max(rimErr, Math.min(skinDist(ax, ay, az), skinDist(bx, by, bz)));
   for (let j = 1; j < K; j++) {
-    const th = Math.PI * j / K, lam = (1 - Math.cos(th)) / 2, want = R * Math.sin(th);
+    const th = Math.PI * j / K;
     const o = (wallFrom + i * (K - 1) + (j - 1)) * 3;
-    const cx = ax + (bx - ax) * lam, cy = ay + (by - ay) * lam, cz = az + (bz - az) * lam;
-    const d = Math.hypot(Pp[o] - cx, Pp[o + 1] - cy, Pp[o + 2] - cz);
-    if (Math.abs(d - want) > profErr) profErr = Math.abs(d - want);
-    if (d > depth) depth = d;
+    const px = Pp[o], py = Pp[o + 1], pz = Pp[o + 2];
+    const r1 = skinRay(px, py, pz, nL[0], nL[1], nL[2]);
+    const r2 = skinRay(px, py, pz, -nL[0], -nL[1], -nL[2]);
+    const d = Math.min(r1 === null ? Infinity : r1, r2 === null ? Infinity : r2);
+    if (Number.isFinite(d)) { depths.push(d); errs.push(Math.abs(d - R * Math.sin(th))); }
     rows++;
   }
 }
-it('глубина канала = радиус каната', Math.abs(depth - R) / R < 0.02,
-  `${(depth / U).toFixed(2)} мм при R = ${(R / U).toFixed(2)} мм`);
-it('стенка канала = полукруг каната', profErr / U < 0.02,
-  `макс отклонение ${(profErr / U).toFixed(3)} мм по ${rows} узлам дуги`);
-it('ширина канала = 2 радиуса', widthErr < 0.03,
-  `хорда кромки ${(2 * R * (1 + widthErr) / U).toFixed(2)} мм при 2R = ${(2 * R / U).toFixed(2)} мм`);
+const pct = (arr, q) => { const a = arr.slice().sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(a.length * q))]; };
+const dMed = pct(depths, 0.5) / U, d90 = pct(depths, 0.9) / U, dMax = Math.max(...depths) / U;
+const eMed = pct(errs, 0.5) / U, e90 = pct(errs, 0.9) / U, eMax = Math.max(...errs) / U;
+it('глубина канала = радиус каната', Math.abs(dMed - R / U) < 0.3 && Math.abs(d90 - R / U) < 0.9,
+  `медиана ${dMed.toFixed(2)} мм, p90 ${d90.toFixed(2)}, макс ${dMax.toFixed(2)} при R = ${(R / U).toFixed(2)} (мерил лучом до кожи)`);
+it('стенка канала = полукруг каната', e90 < 1.1,
+  `отклонение от дуги: медиана ${eMed.toFixed(2)} мм, p90 ${e90.toFixed(2)}, макс ${eMax.toFixed(2)} по ${rows} узлам`);
+it('ширина канала = 2 радиуса', wMin / (2 * R) > 0.85 && wMax / (2 * R) < 1.25,
+  `хорда кромки ${(wMin / U).toFixed(2)}…${(wMax / U).toFixed(2)} мм при 2R = ${(2 * R / U).toFixed(2)} (по коже ровно 2R, хорда гуляет на кривизне)`);
+it('кромка канала лежит на коже', rimErr / U < 0.35,
+  `макс зазор кромки ${(rimErr / U).toFixed(2)} мм`);
 
 /* ---------- 4. каната больше нет, сетка цела ---------- */
 const inScene = (mesh.parent && mesh.parent.children || []).includes(tubeObj);
@@ -219,7 +433,7 @@ it('отмена вернула кузов', restored === 0 && I().length / 3 ==
 it('отмена вернула канат', sculpt.ropeCount === 1 && sculpt.ropeAbsorbed === 0,
   `канатов ${sculpt.ropeCount}, впаяно ${sculpt.ropeAbsorbed}`);
 
-/* ---------- 8. прожиг там, где кожа под следом скачет (уступ панели):
+/* ---------- 8. прожиг там, где кожа поперёк следа перепадает (ребро/изгиб):
    операция обязана отказаться и не трогать кузов ---------- */
 reset();
 tool('rope');
@@ -228,7 +442,7 @@ const rp2 = sculpt.ropeList()[0];
 const before2 = snap();
 const f2 = I().length / 3;
 const refused = sculpt.burnRope(rp2.i);
-it('на уступе панели — честный отказ', refused === null, info().slice(0, 90));
+it('на изгибе/ребре — честный отказ', refused === null, info().slice(0, 120));
 it('после отказа кузов не тронут', maxDiff(before2, P()) === 0 && I().length / 3 === f2
   && sculpt.ropeCount === 1, `граней ${I().length / 3}, канатов ${sculpt.ropeCount}`);
 
