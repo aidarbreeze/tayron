@@ -2791,7 +2791,10 @@ export function initSculpt(opts) {
        каналом зашивается узкая лента. Канат как объект сцены исчезает. */
     const Q = { 1: { spd: 2.5, limit: 30000 }, 2: { spd: 3, limit: 90000 },
                 3: { spd: 4, limit: 180000 } }[ropeQual] || { spd: 3, limit: 90000 };
-    const cr = cutGrooveByRope(rp, Object.assign({}, opts, { spd: opts.spd || Q.spd, limit: Q.limit }));
+    let cr = cutGrooveByRope(rp, Object.assign({}, opts, { spd: opts.spd || Q.spd, limit: Q.limit }));
+    /* шов не сошёлся на одной «молнии» — пробуем вторую (лента по 3D-близости) */
+    if (cr.ok === false && /шов кожи и канала/.test(String(cr.why || '')) && !opts.belt)
+      cr = cutGrooveByRope(rp, Object.assign({}, opts, { belt: 'prox', spd: opts.spd || Q.spd, limit: Q.limit }));
     if (cr.ok === false) {
       if (opts.dbg) console.log('[burn] отказ:', cr.why);
       restore(snap0);
@@ -3332,6 +3335,17 @@ export function initSculpt(opts) {
     for (let i = M - 1; i >= 0; i--) bowl.push(pR[i]);
     for (let j = J - 1; j >= 1; j--) bowl.push(chA[j]);
     /* старт — угол (s = 0, t = −R) */
+    /* петля кожи: старт с узла у того же угла */
+    let start = 0, bestD = Infinity;
+    const corner0 = atST(0, -R, 0);
+    for (let i = 0; i < ring.length; i++) {
+      const o = ring[i] * 3;
+      const d = Math.hypot(src[o] - corner0[0], src[o + 1] - corner0[1], src[o + 2] - corner0[2]);
+      if (d < bestD) { bestD = d; start = i; }
+    }
+    const ringO = ring.slice(start).concat(ring.slice(0, start));
+    const posOf = (v) => [src[v * 3], src[v * 3 + 1], src[v * 3 + 2]];
+    const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
     const uOf = (arr) => {
       let tot = 0;
       const u = [0];
@@ -3345,36 +3359,38 @@ export function initSculpt(opts) {
       for (let i = 0; i < u.length; i++) u[i] /= tot;
       return u;
     };
-    /* петля кожи: старт с узла у того же угла */
-    let start = 0, bestD = Infinity;
-    const corner0 = atST(0, -R, 0);
-    for (let i = 0; i < ring.length; i++) {
-      const o = ring[i] * 3;
-      const d = Math.hypot(src[o] - corner0[0], src[o + 1] - corner0[1], src[o + 2] - corner0[2]);
-      if (d < bestD) { bestD = d; start = i; }
-    }
-    const ringO = ring.slice(start).concat(ring.slice(0, start));
-    const posOf = (v) => [src[v * 3], src[v * 3 + 1], src[v * 3 + 2]];
-    const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-
     const patchStart = liveIndex.length / 3;
-    /* 5) лента между кромкой кожи и кромкой канала: два замкнутых обхода
-       сшиваем «молнией» ПО БЛИЗОСТИ, а не по доле длины дуги — на грубой
-       панели (стекло: 43 узла петли) шаги дуг несоизмеримы, и молния по длине
-       шла накрест, давая десятки дефектов и лепестки. Оба обхода всё равно
-       монотонны, поэтому накрест пойти не могут. */
     const nA = ringO.length, nB = bowl.length;
     let ia = 0, ib = 0;
     const faces0 = extraFaces.length;
-    const A_ = (i) => posOf(ringO[i % nA]);
-    const B_ = (j) => posOf(bowl[j % nB]);
-    while (ia < nA - 1 || ib < nB - 1) {
-      if (ib >= nB - 1) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; continue; }
-      if (ia >= nA - 1) { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; continue; }
-      const dA = dist3(A_(ia + 1), B_(ib));
-      const dB = dist3(A_(ia), B_(ib + 1));
-      if (dA <= dB) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; }
-      else { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; }
+    /* Две «молнии»: по доле длины дуги (хороша на равномерной сетке) и по
+       3D-близости узлов (хороша на грубой панели, где шаги дуг несоизмеримы).
+       По умолчанию идём по длине дуги, а burnRope при отказе пробует вторую. */
+    if (opts.belt === 'prox') {
+      const A_ = (i) => posOf(ringO[i % nA]);
+      const B_ = (j) => posOf(bowl[j % nB]);
+      while (ia < nA - 1 || ib < nB - 1) {
+        if (ib >= nB - 1) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; continue; }
+        if (ia >= nA - 1) { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; continue; }
+        const dA = dist3(A_(ia + 1), B_(ib));
+        const dB = dist3(A_(ia), B_(ib + 1));
+        if (dA <= dB) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; }
+        else { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; }
+      }
+    } else {
+      const uRing = uOf(ringO), uBowl = uOf(bowl);
+      while (ia < nA || ib < nB) {
+        const na = (ia + 1) % nA, nb = (ib + 1) % nB;
+        const uaNext = ia + 1 >= nA ? uRing[na] + 1 : uRing[na];
+        const ubNext = ib + 1 >= nB ? uBowl[nb] + 1 : uBowl[nb];
+        if (ib >= nB || (ia < nA && uaNext <= ubNext)) {
+          pushFace(ringO[ia], ringO[na], bowl[ib % nB]);
+          ia++;
+        } else {
+          pushFace(ringO[ia % nA], bowl[nb], bowl[ib]);
+          ib++;
+        }
+      }
     }
     const beltFaces = (extraFaces.length - faces0) / 3;
 
@@ -3570,11 +3586,7 @@ export function initSculpt(opts) {
     if (windFaults) {
       /* грубая отдельная панель (стекло, накладка): на петле из десятков
          узлов шов не сходится в принципе — говорим это прямо, а не «дефекты» */
-      const coarse = ring.length < 2.2 * M;
-      return { ok: false, why: coarse
-        ? `панель слишком грубая для прожига (кромка ${ring.length} узлов на ${M} станций) — ` +
-          'проведите канат по кузовной панели'
-        : `шов кожи и канала не сошёлся (${windFaults} дефектов сетки)` };
+      return { ok: false, why: `шов кожи и канала не сошёлся (${windFaults} дефектов сетки)` };
     }
 
     /* orientMesh выровнял обход ВСЕХ граней по соседям, поэтому отдельный
