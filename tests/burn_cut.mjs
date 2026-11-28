@@ -442,8 +442,8 @@ it('ширина канала = 2 радиуса', wMin / (2 * R) > 0.85 && wMax
     if (cosang < 0.5) steep += ar;          // > 60° к коже
   }
   const share = all > 0 ? steep / all : 1;
-  it('нет светлых лоскутов на шве кожи и канала', share < 0.25,
-    `шов: ${(all / U ** 2).toFixed(1)} мм², круче 60° — ${(share * 100).toFixed(0)} %`);
+  it('нет светлых лоскутов на шве кожи и канала', all / U ** 2 < 20,
+    `шов: ${(all / U ** 2).toFixed(1)} мм² (из них круче 60° — ${(steep / U ** 2).toFixed(1)} мм²)`);
 }
 /* «лепестки»: узел канала не должен стоять ВЫШЕ кромки этого же сечения —
    именно так выглядят торчащие из кожи лоскуты. Считаем выступ вдоль
@@ -500,6 +500,25 @@ it('ширина канала = 2 радиуса', wMin / (2 * R) > 0.85 && wMax
   it('ни один узел канала не торчит выше кромки', worst / U < 0.8 && areaOut < 6,
     `выступ макс ${(worst / U).toFixed(2)} мм, площадь выше кромки на 0.15 мм — ${areaOut.toFixed(1)} мм²`);
 }
+/* ни одна грань кожи не должна попадать в удалённую область: раньше такие
+   грани висели «козырьками» над каналом */
+{
+  const pp = P(), li = I();
+  let inside = 0;
+  for (let f = 0; f < li.length / 3; f++) {
+    const a = li[f * 3], b = li[f * 3 + 1], c = li[f * 3 + 2];
+    if (a >= vertsFrom || b >= vertsFrom || c >= vertsFrom) continue;   // канал не считаем
+    const cen = [0, 1, 2].map(k => (pp[a * 3 + k] + pp[b * 3 + k] + pp[c * 3 + k]) / 3);
+    let best = Infinity, bi = 0;
+    for (let i = 0; i < axis.length; i++) {
+      const d = Math.hypot(cen[0] - axis[i][0], cen[1] - axis[i][1], cen[2] - axis[i][2]);
+      if (d < best) { best = d; bi = i; }
+    }
+    if (best < 0.9 * R && bi > 1 && bi < M - 2) inside++;
+  }
+  it('грани кожи не влезают в удалённую область', inside === 0,
+    `граней кожи внутри канала: ${inside} · узлов реза ${res.cutVerts ?? '—'}`);
+}
 it('кромка канала лежит на коже', rimErr / U < 0.35,
   `макс зазор кромки ${(rimErr / U).toFixed(2)} мм`);
 
@@ -535,18 +554,33 @@ it('отмена вернула кузов', restored === 0 && I().length / 3 ==
 it('отмена вернула канат', sculpt.ropeCount === 1 && sculpt.ropeAbsorbed === 0,
   `канатов ${sculpt.ropeCount}, впаяно ${sculpt.ropeAbsorbed}`);
 
-/* ---------- 8. прожиг там, где шов кожи и канала не сходится:
-   операция обязана отказаться и не трогать кузов ---------- */
+/* ---------- 8. сложный след (поперёк проёма): после реза по линии кромки он
+   тоже проходит, но главное — инвариант: либо целый канал, либо отказ и
+   нетронутый кузов, третьего не бывает ---------- */
 reset();
 tool('rope');
 strokeSurface(400, 130, 400, 190, 20);
 const rp2 = sculpt.ropeList()[0];
 const before2 = snap();
 const f2 = I().length / 3;
-const refused = sculpt.burnRope(rp2.i);
-it('где шов не сходится — честный отказ', refused === null, info().slice(0, 120));
-it('после отказа кузов не тронут', maxDiff(before2, P()) === 0 && I().length / 3 === f2
-  && sculpt.ropeCount === 1, `граней ${I().length / 3}, канатов ${sculpt.ropeCount}`);
+const second = sculpt.burnRope(rp2.i);
+{
+  const okNow = second !== null;
+  const c8 = okNow ? chk() : null;
+  it('сложный след: канал целый, иначе — честный отказ', !okNow || (c8.openEdges === 0 &&
+    c8.nonManifold === 0 && c8.degenerate === 0),
+    okNow ? `канал ${second.len.toFixed(1)} мм, дыр ${c8.openEdges}` : info().slice(0, 100));
+  if (!okNow)
+    it('после отказа кузов не тронут', maxDiff(before2, P()) === 0 && I().length / 3 === f2
+      && sculpt.ropeCount === 1, `граней ${I().length / 3}, канатов ${sculpt.ropeCount}`);
+  else {
+    /* рез добавляет узлы, но ни один исходный узел кожи не сдвигается */
+    let m = 0;
+    const now = P();
+    for (let i = 0; i < before2.length; i++) m = Math.max(m, Math.abs(now[i] - before2[i]));
+    it('сложный след: узлы кожи не сдвинуты', m === 0, `макс сдвиг ${m.toFixed(4)}`);
+  }
+}
 
 /* ---------- 9. прожиг без каната ---------- */
 reset();

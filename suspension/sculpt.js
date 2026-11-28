@@ -2791,10 +2791,16 @@ export function initSculpt(opts) {
        каналом зашивается узкая лента. Канат как объект сцены исчезает. */
     const Q = { 1: { spd: 2.5, limit: 30000 }, 2: { spd: 3, limit: 90000 },
                 3: { spd: 4, limit: 180000 } }[ropeQual] || { spd: 3, limit: 90000 };
-    let cr = cutGrooveByRope(rp, Object.assign({}, opts, { spd: opts.spd || Q.spd, limit: Q.limit }));
-    /* шов не сошёлся на одной «молнии» — пробуем вторую (лента по 3D-близости) */
-    if (cr.ok === false && /шов кожи и канала/.test(String(cr.why || '')) && !opts.belt)
-      cr = cutGrooveByRope(rp, Object.assign({}, opts, { belt: 'prox', spd: opts.spd || Q.spd, limit: Q.limit }));
+    let cur = rp;
+    let cr = cutGrooveByRope(cur, Object.assign({}, opts, { spd: opts.spd || Q.spd, limit: Q.limit }));
+    /* шов не сошёлся на одной «молнии» — откатываемся и пробуем вторую
+       (лента по 3D-близости). Без откатa вторая попытка шла по уже
+       разрезанной сетке и резала втрое больше. */
+    if (cr.ok === false && /шов кожи и канала/.test(String(cr.why || '')) && !opts.belt) {
+      restore(snap0);
+      cur = ropes[i] || rp;
+      cr = cutGrooveByRope(cur, Object.assign({}, opts, { belt: 'prox', spd: opts.spd || Q.spd, limit: Q.limit }));
+    }
     if (cr.ok === false) {
       if (opts.dbg) console.log('[burn] отказ:', cr.why);
       restore(snap0);
@@ -2806,21 +2812,22 @@ export function initSculpt(opts) {
     if (opts.dbg) console.log('[cut]', JSON.stringify(cr));
     const L = cr.L;
     const secs = (performance.now() - t0) / 1000;
-    const name = rp.name;
-    setAbsorbed(rp, true);            // канат уходит: то, что выступало, не существует
+    const name = cur.name;
+    setAbsorbed(cur, true);           // канат уходит: то, что выступало, не существует
     ropeSel = pickRope();
     tintRopes();
     syncRopeRow();
     const out = { rope: name, mode: 'cut', width: (R * 2) / U, depth: R / U, len: L / U,
       removed: cr.removedFaces, stations: cr.M, belt: cr.beltFaces,
       wall: (cr.M - 1) * cr.K * 2, caps: 2 * (cr.K + cr.J) * 2, added: cr.M * (cr.K - 1) + 40,
-      M: cr.M, K: cr.K, J: cr.J, ringVerts: cr.ring, vertsFrom: cr.vertsFrom, dn0: cr.dn0,
+      M: cr.M, K: cr.K, J: cr.J, ringVerts: cr.ring, vertsFrom: cr.vertsFrom, dn0: cr.dn0, cutVerts: cr.cutVerts,
       stS: cr.stS, wallFrom: cr.wallFrom,
       wallTo: cr.wallTo, sealed: cr.sealed, windFaults: cr.windFaults, secs };
-    rp.burn = out;
+    cur.burn = out;
     syncInfo(`🔥 канал по канату «${name}»: ${(R * 2 / U).toFixed(2)} мм шириной, ` +
       `${(R / U).toFixed(2)} мм глубиной, длина ${(L / U).toFixed(1)} мм · ` +
-      `кожа внутри следа удалена (${cr.removedFaces} граней), на её место встали грани каната ` +
+      `кожа внутри следа удалена (${cr.removedFaces} граней, ещё ${cr.cutFaces || 0} подрезано по кромке), ` +
+      `на её место встали грани каната ` +
       `(${cr.M} станций × ${cr.K}, ${(cr.M - 1) * cr.K * 2} граней + торцы и лента) · ` +
       `узлы кожи не сдвинуты · самого каната нет · ${secs.toFixed(2)} с`);
     return out;
@@ -3055,20 +3062,91 @@ export function initSculpt(opts) {
     ensureTopo(); flush();
     cache.clear();
 
-    /* 2) удалить грани, целиком попавшие в след: их место займут грани каната */
-    let removedFaces = 0;
+    /* 2) РЕЗ ПО ЛИНИИ КРОМКИ. Грани, целиком попавшие в след, убираем, а те,
+       что лишь задевают след, разрезаем ровно по границе. Раньше такие грани
+       оставались целыми и влезали в удалённую область — на рендере они висели
+       «козырьками» над каналом. После разреза в следе нет ни одной грани кожи,
+       а на границе остаётся ряд узлов (те самые «точечки»), к которым и
+       пришивается канал: их координаты лежат точно на линии реза. */
+    let removedFaces = 0, cutFaces = 0;
+    const cutVerts = [];                        // узлы, добавленные резом
     {
+      const gq = [(q) => q.t - R, (q) => -q.s, (q) => q.s - L];  // внутрь: ≤ 0
+      const planes = gq.map(g => (v) => g(P(v)));
+      const inSlab = (v) => { const q = P(v); return q.dn >= -slab && q.dn <= slab; };
+      /* точка пересечения ребра a–b с плоскостью k (бисекция по самой грани) */
+      const crossCache = new Map();
+      const crossOn = (a, b, k) => {
+        const key = (a < b ? a + ':' + b : b + ':' + a) + ':' + k;
+        const hit0 = crossCache.get(key);
+        if (hit0 !== undefined) return hit0;
+        const ga = planes[k](a), gb = planes[k](b);
+        const pa = [src[a * 3], src[a * 3 + 1], src[a * 3 + 2]];
+        const pb = [src[b * 3], src[b * 3 + 1], src[b * 3 + 2]];
+        let lo = 0, hi = 1;
+        for (let it = 0; it < 18; it++) {
+          const m = (lo + hi) / 2;
+          const p = [pa[0] + (pb[0] - pa[0]) * m, pa[1] + (pb[1] - pa[1]) * m, pa[2] + (pb[2] - pa[2]) * m];
+          const gm = gq[k](probe(p[0], p[1], p[2]));
+          if ((gm <= 0) === (ga <= 0)) lo = m; else hi = m;
+        }
+        const m = (lo + hi) / 2;
+        const p = [pa[0] + (pb[0] - pa[0]) * m, pa[1] + (pb[1] - pa[1]) * m, pa[2] + (pb[2] - pa[2]) * m];
+        const nv = addFileVert(p);
+        cutVerts.push(nv);
+        crossCache.set(key, nv);
+        return nv;
+      };
+      /* многоугольник (список узлов) обрезаем полуплоскостью: sign=+1 — оставить
+         внутри (g ≤ 0), sign=−1 — оставить снаружи */
+      const clip = (poly, k, sign) => {
+        const out = [];
+        const gv = (v) => sign * planes[k](v);
+        for (let i = 0; i < poly.length; i++) {
+          const A = poly[i], B = poly[(i + 1) % poly.length];
+          const ga = gv(A), gb = gv(B);
+          if (ga > 0 && gb > 0) continue;
+          if (ga <= 0 && gb <= 0) { out.push(B); continue; }
+          const X = crossOn(A, B, k);
+          if (ga <= 0) { out.push(X); }
+          else { out.push(X); out.push(B); }
+        }
+        return out;
+      };
       const keep = [];
       const li = liveIndex;
       for (let i = 0; i < li.length; i += 3) {
         const a = li[i], b = li[i + 1], c = li[i + 2];
-        if (F(a) <= 0 && F(b) <= 0 && F(c) <= 0) { removedFaces++; continue; }
-        keep.push(a, b, c);
+        /* чужие оболочки (изнанка, стекло за уступом) не трогаем */
+        if (!inSlab(a) && !inSlab(b) && !inSlab(c)) { keep.push(a, b, c); continue; }
+        const fa = F(a), fb = F(b), fc = F(c);
+        if (fa <= 0 && fb <= 0 && fc <= 0) { removedFaces++; continue; }
+        /* «целиком снаружи» не значит «не пересекается с границей»: грань может
+           задевать ДРУГУЮ полуплоскость (например, торец). Поэтому режем все
+           грани в полосе — если пересечений нет, кусок вернётся тем же. */
+        /* грань задевает след: режем по трём полуплоскостям и берём то, что
+           осталось СНАРУЖИ — куски не перекрываются и покрывают ровно внешнюю
+           часть грани */
+        let cur = [a, b, c];
+        let emitted = 0;
+        for (let k = 0; k < 3; k++) {
+          const outPoly = clip(cur, k, -1);
+          if (outPoly.length >= 3) {
+            for (let t = 1; t + 1 < outPoly.length; t++) keep.push(outPoly[0], outPoly[t], outPoly[t + 1]);
+            emitted++;
+          }
+          cur = clip(cur, k, 1);
+          if (cur.length < 3) break;
+        }
+        if (!emitted) removedFaces++;                 // грань целиком в следе
+        else if (cur.length >= 3 || emitted > 1) cutFaces++;   // подрезана по кромке
       }
       setIndex(Int32Array.from(keep));
       flush();
       cache.clear();
     }
+    if (opts.dbg) console.log('[cut] рез: узлов на кромке', cutVerts.length,
+      '· граней убрано', removedFaces, '· подрезано по кромке', cutFaces);
 
     /* 3) кромка: острова внутри следа убираем, мелкие дырки заклеиваем —
        остаётся одна петля, за которую и будем пришивать канал */
@@ -3095,7 +3173,7 @@ export function initSculpt(opts) {
     const sideOf = ring.map(v => P(v));
     const nLeft = sideOf.filter(q => q.side < 0 && q.s > 0.2 * R && q.s < L - 0.2 * R).length;
     const nRight = sideOf.filter(q => q.side > 0 && q.s > 0.2 * R && q.s < L - 0.2 * R).length;
-    const M = Math.min(240, Math.max(10, Math.round((nLeft + nRight) / 2)));
+    const M = Math.min(400, Math.max(10, Math.round((nLeft + nRight) / 2)));
     const vertsFrom = count;                      // с этого узла начинаются грани каната
     const J = 8;                                  // долей по торцевой хорде (= K: торец сшивается 1:1)
     /* Поперечное положение кромки канала берём У ПЕТЛИ КОЖИ, а не строго ±R:
@@ -3593,7 +3671,7 @@ export function initSculpt(opts) {
        разворот патча больше не нужен: он ломал согласованность (стенд ловил
        63 ребра с неверным обходом) */
     const flipped = false;
-    return { ok: true, removedFaces, closedHoles, ring: ring.length, M, K, J,
+    return { ok: true, removedFaces, cutFaces, closedHoles, cutVerts: cutVerts.length, ring: ring.length, M, K, J,
       beltFaces, wallFaces: (M - 1) * K * 2, stations: M, L, R, vertsFrom, dn0, sealed,
       wallFrom, wallTo, welded,
       stS: stS.slice(), windFaults,
