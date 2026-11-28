@@ -445,6 +445,61 @@ it('ширина канала = 2 радиуса', wMin / (2 * R) > 0.85 && wMax
   it('нет светлых лоскутов на шве кожи и канала', share < 0.25,
     `шов: ${(all / U ** 2).toFixed(1)} мм², круче 60° — ${(share * 100).toFixed(0)} %`);
 }
+/* «лепестки»: узел канала не должен стоять ВЫШЕ кромки этого же сечения —
+   именно так выглядят торчащие из кожи лоскуты. Считаем выступ вдоль
+   нормали пути относительно линии кромки */
+{
+  let worst = 0, areaOut = 0;
+  const pp = P(), li = I(), vf2 = vertsFrom;
+  const dnOf = (x, y, z, ax) => {
+    // ближайшая точка оси → нормаль пути → высота узла над плоскостью пути
+    let best = Infinity, bi = 0, bu = 0;
+    for (let i = 0; i + 1 < axis.length; i++) {
+      const a = axis[i], b = axis[i + 1];
+      const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+      const l2 = dx * dx + dy * dy + dz * dz || 1;
+      let u = ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / l2;
+      u = Math.max(0, Math.min(1, u));
+      const d = Math.hypot(x - a[0] - dx * u, y - a[1] - dy * u, z - a[2] - dz * u);
+      if (d < best) { best = d; bi = i; bu = u; }
+    }
+    const a = axis[bi], b = axis[bi + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const l2 = dx * dx + dy * dy + dz * dz || 1;
+    const u = Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / l2));
+    const n2 = skinNormal(a[0] + dx * u, a[1] + dy * u, a[2] + dz * u);
+    return (x - (a[0] + dx * u)) * n2[0] + (y - (a[1] + dy * u)) * n2[1] + (z - (a[2] + dz * u)) * n2[2];
+  };
+  const rimDn = [];
+  for (let i = 0; i < M; i++) {
+    const a = (vf2 + i) * 3, b = (vf2 + M + i) * 3;
+    rimDn.push(Math.max(dnOf(pp[a], pp[a + 1], pp[a + 2]), dnOf(pp[b], pp[b + 1], pp[b + 2])));
+  }
+  const rimAt = (x, y, z) => {                  // кромка того же сечения
+    let best = Infinity, bi = 0;
+    for (let i = 0; i < axis.length; i++) {
+      const d = Math.hypot(x - axis[i][0], y - axis[i][1], z - axis[i][2]);
+      if (d < best) { best = d; bi = i; }
+    }
+    return rimDn[Math.min(M - 1, bi)];
+  };
+  for (let f = 0; f < li.length / 3; f++) {
+    const t3 = [li[f * 3], li[f * 3 + 1], li[f * 3 + 2]];
+    if (t3.every(v => v < vf2)) continue;
+    const cen = t3.map(v => [pp[v * 3], pp[v * 3 + 1], pp[v * 3 + 2]])
+      .reduce((o, q) => [o[0] + q[0] / 3, o[1] + q[1] / 3, o[2] + q[2] / 3], [0, 0, 0]);
+    const pr = dnOf(cen[0], cen[1], cen[2]) - rimAt(cen[0], cen[1], cen[2]);
+    if (pr > 0.15 * U) {
+      const q = t3.map(v => [pp[v * 3], pp[v * 3 + 1], pp[v * 3 + 2]]);
+      const u = q[1].map((x, k) => x - q[0][k]), w = q[2].map((x, k) => x - q[0][k]);
+      const cr = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+      areaOut += Math.hypot(...cr) / 2 / U ** 2;
+    }
+    if (pr > worst) worst = pr;
+  }
+  it('ни один узел канала не торчит выше кромки', worst / U < 0.8 && areaOut < 6,
+    `выступ макс ${(worst / U).toFixed(2)} мм, площадь выше кромки на 0.15 мм — ${areaOut.toFixed(1)} мм²`);
+}
 it('кромка канала лежит на коже', rimErr / U < 0.35,
   `макс зазор кромки ${(rimErr / U).toFixed(2)} мм`);
 

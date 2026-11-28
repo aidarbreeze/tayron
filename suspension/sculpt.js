@@ -3206,14 +3206,35 @@ export function initSculpt(opts) {
     })();
     /* кромка канала — на настоящей коже: высота из луча, интерполяция по
        кромке только как запасной вариант, если луч не попал */
+    /* высота кожи у ближайшего узла петли этого борта: интерполяция по s через
+       пропуск в петле врёт на миллиметры (мерил: кромка уходила на 2 мм над
+       кожей), а ближайший узел всегда рядом */
+    const ringPts = ring.map(v => ({ ...P(v), v }));
+    const nearRing = (s0, sgn, list) => {
+      const base = atST(s0, sgn * R, 0);
+      const sg0 = segAt(s0);
+      const n0 = nmAt(sg0.i, sg0.u);
+      let best = null, bd = Infinity;
+      for (const q of ringPts) {
+        if ((q.side > 0 ? 1 : -1) !== sgn) continue;
+        const d = Math.abs(q.s - s0) * 1.0 + Math.abs(q.dn) * 0.2;
+        if (d < bd) { bd = d; best = q; }
+      }
+      if (!best) return interpDn(list, s0, fallbackDn);
+      return best.dn;
+    };
     let rays = 0, hits = 0, far = 0;
     const rimH = (s0, sgn, list) => {
       const h = skinHeight(s0, sgn); rays++;
-      const fb = interpDn(list, s0, fallbackDn);
+      const fb = nearRing(s0, sgn, list);
       if (h === null) return fb;
       /* луч попал в другой слой панели (дальше 1.6R от плоскости пути) —
          это не кожа под канатом, берём интерполяцию по настоящей кромке */
       if (Math.abs(h) > 1.6 * R) { far++; return fb; }
+      /* луч прошёл в соседний слой и вернулся «с другой стороны» складки:
+         если высота расходится с настоящей кромкой больше чем на 0.6 мм,
+         верим кромке — иначе кромка канала повисает над кожей на 2 мм */
+      if (Math.abs(h - fb) > 0.6 * U) { far++; return fb; }
       hits++; return h;
     };
     const dnL = stS.map(s0 => rimH(s0, -1, leftL));
@@ -3234,7 +3255,7 @@ export function initSculpt(opts) {
     const prof = stS.map((s0, i) => profT.map((f, k) => {
       if (k === 0) return dnL[i];
       if (k === 4) return dnR[i];
-      const fb = interpDn(f < 0 ? leftL : rightL, s0, fallbackDn);
+      const fb = nearRing(s0, f < 0 ? -1 : 1, f < 0 ? leftL : rightL);
       return skinNear(s0, f, fb);
     }));
     const bendAt = (i, lam) => {
@@ -3269,8 +3290,30 @@ export function initSculpt(opts) {
     const dn0 = stS.map((s0, i) => prof[i][2]);
     const tL = stS.map(s0 => ringT(ringL, s0));
     const tR = stS.map(s0 => ringT(ringR, s0));
-    const pL = stS.map((s, i) => addFileVert(atST(s, -tL[i], dnL[i])));
-    const pR = stS.map((s, i) => addFileVert(atST(s, tR[i], dnR[i])));
+    /* Кромка не должна висеть над кожей: если посчитанная точка ушла от
+       ближайшего узла петли дальше 0.5R (складка, пропуск в петле, блик луча
+       в соседний слой), кромку ставим в сам узел петли. Так на краю канала не
+       бывает лепестков, торчащих на миллиметр-два. */
+    const snapRim = (p, sgn, s0) => {
+      let best = null, bd = Infinity;
+      for (const q of ringPts) {
+        if ((q.side > 0 ? 1 : -1) !== sgn) continue;
+        const v = q.v * 3;
+        const d = Math.hypot(p[0] - src[v], p[1] - src[v + 1], p[2] - src[v + 2]);
+        if (d < bd) { bd = d; best = q; }
+      }
+      if (!best) return p;
+      /* высота кромки против настоящей кромки кожи: если канал выше кожи
+         больше чем на 0.4 мм, опускаем точку до кожи (ширину не трогаем) */
+      const hh = probe(p[0], p[1], p[2]).dn;
+      if (hh <= best.dn + 0.4 * U) return p;
+      const sg = segAt(s0);
+      const n = nmAt(sg.i, sg.u);
+      const d = best.dn - hh;
+      return [p[0] + n[0] * d, p[1] + n[1] * d, p[2] + n[2] * d];
+    };
+    const pL = stS.map((s, i) => addFileVert(snapRim(atST(s, -tL[i], dnL[i]), -1, s)));
+    const pR = stS.map((s, i) => addFileVert(snapRim(atST(s, tR[i], dnR[i]), 1, s)));
     /* торцевые хорды: концы — те же узлы, что и у бортов канала, иначе на
        углах получаются два совпадающих узла и сетка там рвётся */
     const chA = [pL[0]], chB = [pL[M - 1]];
@@ -3393,9 +3436,24 @@ export function initSculpt(opts) {
         chALat.push(-tL[0] + (tR[0] + tL[0]) * k);
         chBLat.push(-tL[M - 1] + (tR[M - 1] + tL[M - 1]) * k);
       }
+      /* Торец — веер из центра между хордой и крайним рядом канала. Раньше
+         торец сшивался «молнией» по поперечной координате, и там, где шаги
+         хорды и ряда не совпадают, получались грани через весь канал — это и
+         были большие лоскуты на концах (видно на скриншотах). Веер всегда
+         даёт плоский диск и накрест пойти не может. */
+      const fan = (chord, row) => {
+        const loop = chord.slice().concat(row.slice(1, -1).reverse());
+        if (loop.length < 4) return;
+        let cx = 0, cy = 0, cz = 0;
+        for (const v of loop) { cx += src[v * 3]; cy += src[v * 3 + 1]; cz += src[v * 3 + 2]; }
+        cx /= loop.length; cy /= loop.length; cz /= loop.length;
+        const c = addFileVert([cx, cy, cz]);
+        for (let k = 0; k < loop.length; k++)
+          pushFace(c, loop[k], loop[(k + 1) % loop.length]);
+      };
       /* торцевой ряд идёт слева направо: у s = 0 это rings[0], у s = L — последний */
-      capFill(chA, chALat, rings[0], ringLat[0]);
-      capFill(chB, chBLat, rings[M - 1], ringLat[M - 1]);
+      fan(chA, rings[0]);
+      fan(chB, rings[M - 1]);
     }
     commitFaces();
     ensureTopo(); flush();
