@@ -261,6 +261,35 @@ reset();
 }
 
 /* ---------- 15. прожиг: канат встраивается в кузов ---------- */
+/* нумерация вершин после прожига другая (висячие узлы выбрасываются), поэтому
+   «кожа не сдвинута» проверяем по координатам: каждый исходный узел либо стоит
+   на своём месте, либо попал в след каната */
+const posSetOf = (arr) => {
+  const s = new Set();
+  for (let i = 0; i < arr.length; i += 3) s.add(arr[i].toFixed(4) + ',' + arr[i + 1].toFixed(4) + ',' + arr[i + 2].toFixed(4));
+  return s;
+};
+const axisOf = (rr) => {
+  const pp = P(), out = [];
+  for (let i = 0; i < rr.M; i++) {
+    const a = (rr.vertsFrom + i) * 3, b = (rr.vertsFrom + rr.M + i) * 3;
+    out.push([(pp[a] + pp[b]) / 2, (pp[a + 1] + pp[b + 1]) / 2, (pp[a + 2] + pp[b + 2]) / 2]);
+  }
+  return out;
+};
+const axisDist = (axis, x, y, z) => {
+  let best = Infinity;
+  for (let i = 0; i + 1 < axis.length; i++) {
+    const a = axis[i], b = axis[i + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const l2 = dx * dx + dy * dy + dz * dz || 1;
+    let u = ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / l2;
+    u = Math.max(0, Math.min(1, u));
+    const d = Math.hypot(x - a[0] - dx * u, y - a[1] - dy * u, z - a[2] - dz * u);
+    if (d < best) best = d;
+  }
+  return best;
+};
 {
   reset(); tool('rope');
   strokeSurface(170, 160, 390, 160, 30);      // бок кузова — как рисует пользователь
@@ -269,14 +298,28 @@ reset();
   const t0 = Date.now();
   const burn = sculpt.burnRope();
   const ms = Date.now() - t0;
-  const skinMove = maxDiff(before, P());
+  let lostOut = 0, lostIn = 0;
+  if (burn) {
+    const nowSet = posSetOf(P());
+    const axis = axisOf(burn);
+    const lim = burn.depth * U * 1.6;
+    for (let i = 0; i < before.length; i += 3) {
+      const x = before[i], y = before[i + 1], z = before[i + 2];
+      if (nowSet.has(x.toFixed(4) + ',' + y.toFixed(4) + ',' + z.toFixed(4))) continue;
+      if (axisDist(axis, x, y, z) > lim) lostOut++; else lostIn++;
+    }
+  }
   const fN = I().length / 3;
   const c = chk();
+  const used = new Set(I());
+  let loose = 0;
+  for (let v = 0; v < P().length / 3; v++) if (!used.has(v)) loose++;
   it('15. прожиг: кожа не сдвинута, грани канала встали, сетка цела',
-    !!burn && burn.mode === 'cut' && skinMove === 0 && fN > fB
+    !!burn && burn.mode === 'cut' && lostOut === 0 && fN > fB && loose === 0
       && c.openEdges === 0 && c.nonManifold === 0 && c.watertight,
     `−${burn && burn.removed} граней кожи, +${fN - fB + (burn ? burn.removed : 0)} граней канала, `
-    + `сдвиг кожи ${skinMove}, дыр ${c.openEdges}, неманиф ${c.nonManifold}, ${ms} мс`);
+    + `узлов кожи уехало вне следа ${lostOut} (в следе ${lostIn}), висячих ${loose}, `
+    + `дыр ${c.openEdges}, неманиф ${c.nonManifold}, ${ms} мс`);
 }
 
 /* ---------- 16. «Упростить» ---------- */

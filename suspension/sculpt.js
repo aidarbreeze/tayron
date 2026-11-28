@@ -3174,7 +3174,7 @@ export function initSculpt(opts) {
     const nLeft = sideOf.filter(q => q.side < 0 && q.s > 0.2 * R && q.s < L - 0.2 * R).length;
     const nRight = sideOf.filter(q => q.side > 0 && q.s > 0.2 * R && q.s < L - 0.2 * R).length;
     const M = Math.min(400, Math.max(10, Math.round((nLeft + nRight) / 2)));
-    const vertsFrom = count;                      // с этого узла начинаются грани каната
+    let vertsFrom = count;                        // с этого узла начинаются грани каната
     const J = 8;                                  // долей по торцевой хорде (= K: торец сшивается 1:1)
     /* Поперечное положение кромки канала берём У ПЕТЛИ КОЖИ, а не строго ±R:
        дырка в коже зубчатая (шаг сетки 2–3 мм), и если кромка стоит на ±R,
@@ -3474,7 +3474,7 @@ export function initSculpt(opts) {
 
     /* 6) стенка канала: ряды поперёк, концы ряда — кромка канала */
     const rings = [], ringLat = [];
-    const wallFrom = count;                     // с этого узла идут точки дуги (ряды)
+    let wallFrom = count;                     // с этого узла идут точки дуги (ряды)
     for (let i = 0; i < M; i++) {
       const paL = [src[pL[i] * 3], src[pL[i] * 3 + 1], src[pL[i] * 3 + 2]];
       const paR = [src[pR[i] * 3], src[pR[i] * 3 + 1], src[pR[i] * 3 + 2]];
@@ -3499,7 +3499,7 @@ export function initSculpt(opts) {
       lat.push(tR[i]);
       rings.push(row); ringLat.push(lat);
     }
-    const wallTo = count;
+    let wallTo = count;
     for (let i = 0; i + 1 < M; i++) {
       const A = rings[i], B = rings[i + 1];
       for (let j = 0; j < K; j++) {
@@ -3639,6 +3639,79 @@ export function initSculpt(opts) {
     };
     /* приёмка по тому же критерию, что и в стендах: checkMesh не должен видеть
        ни дыр, ни щипков, ни вывернутых граней — иначе кузов не трогаем */
+    /* Убрать «висячие» узлы: после реза и удаления граней часть узлов не
+       принадлежит ни одной грани — в просмотрщике они видны точками, в модели
+       и в 3MF это мусор. Пересобираем буфер без них и пересчитываем индексы
+       (vertsFrom/wallFrom/wallTo) — грани канала остаются те же. */
+    const compactVerts = () => {
+      const nAll = count;
+      const used = new Uint8Array(nAll);
+      for (let i = 0; i < liveIndex.length; i++) used[liveIndex[i]] = 1;
+      let loose = 0;
+      for (let v = 0; v < nAll; v++) if (!used[v]) loose++;
+      if (!loose) return 0;
+      /* координаты берём из pos по canon: pos — мастер, src пересобирается
+         в flush(), поэтому после реза он ещё старый */
+      const remap = new Int32Array(nAll).fill(-1);
+      let k = 0;
+      for (let v = 0; v < nAll; v++) if (used[v]) remap[v] = k++;
+      const ns = new Float32Array(k * 3);
+      for (let v = 0; v < nAll; v++) {
+        const r = remap[v];
+        if (r < 0) continue;
+        const c = canon[v] * 3;
+        ns[r * 3] = pos[c]; ns[r * 3 + 1] = pos[c + 1]; ns[r * 3 + 2] = pos[c + 2];
+      }
+      const ni = new Int32Array(liveIndex.length);
+      for (let i = 0; i < liveIndex.length; i++) ni[i] = remap[liveIndex[i]];
+      const remapIdx = (v) => (v >= 0 && v < nAll && remap[v] >= 0 ? remap[v] : v);
+      return { loose, ns, ni, remapIdx };
+    };
+    const applyCompact = (res2, refs) => {
+      const { loose, ns, ni, remapIdx } = res2;
+      /* нумерация узлов меняется — переносим координаты и пометки по старому
+         canon (как в restore), иначе маски региона съезжают и «free» врёт */
+      const oC = canon, oVk = vk, oPos = pos, oPos0 = pos0, oCnt = count;
+      const oReg = reg, oDead = dead, oAdd = added, oPend = pending, oFr = front;
+      applySrc(ns);
+      setIndex(ni);
+      count = ns.length / 3;
+      topo = buildTopology(ns, ni);
+      canon = topo.canon; vk = topo.vk;
+      const nNodes = Math.max(vk, count);
+      /* узел старой нумерации → узел новой: через пересчёт ВЕРШИН (remap),
+         иначе с пометками и координатами съезжает всё, что правее дырки */
+      const mapN = new Int32Array(oVk).fill(-1);
+      for (let v = 0; v < oCnt; v++) {
+        const r = remapIdx(v);
+        if (r >= count) continue;
+        mapN[oC[v]] = canon[r];
+      }
+      const put1 = (a, Ctor) => {
+        const b = new Ctor(nNodes);
+        for (let n = 0; n < oVk; n++) { const m = mapN[n]; if (m >= 0 && m < nNodes) b[m] = a[n]; }
+        return b;
+      };
+      pos = new Float32Array(nNodes * 3);
+      pos0 = new Float32Array(nNodes * 3);
+      for (let n = 0; n < oVk; n++) {
+        const m = mapN[n];
+        if (m < 0 || m >= nNodes) continue;
+        pos[m * 3] = oPos[n * 3]; pos[m * 3 + 1] = oPos[n * 3 + 1]; pos[m * 3 + 2] = oPos[n * 3 + 2];
+        pos0[m * 3] = oPos0[n * 3]; pos0[m * 3 + 1] = oPos0[n * 3 + 1]; pos0[m * 3 + 2] = oPos0[n * 3 + 2];
+      }
+      reg = put1(oReg, Uint8Array); dead = put1(oDead, Uint8Array);
+      added = put1(oAdd, Uint8Array); pending = put1(oPend, Uint8Array);
+      front = put1(oFr, Uint8Array);
+      CANON_COL = new Float32Array(nNodes * 3).fill(1);
+      free = freeMask(topo, reg);
+      nrm = null;                       // нормали узлов считаем заново
+      topo.pos0 = pos0; topo.count = count;
+      flush();
+      cache.clear();
+      for (const r of refs) r.v = remapIdx(r.v);
+      return loose;
+    };
     const meshFaults = () => {
       const pos = Float32Array.from(src.subarray(0, count * 3));
       const idx = Uint32Array.from(liveIndex);
@@ -3651,6 +3724,16 @@ export function initSculpt(opts) {
         'удалено', removedFaces, 'dn кромки от', (dns[0] / U).toFixed(2), 'до', (dns[dns.length - 1] / U).toFixed(2),
         'медиана', (dns[dns.length >> 1] / U).toFixed(2), 'мм');
     }
+    /* удаляем висячие узлы (точки в зоне, где канат уже удалил часть модели) */
+    const refs = [{ v: vertsFrom }, { v: wallFrom }, { v: wallTo }];
+    let looseVerts = 0;
+    {
+      const c = compactVerts();
+      if (c) looseVerts = applyCompact(c, refs);
+      vertsFrom = refs[0].v; wallFrom = refs[1].v; wallTo = refs[2].v;
+    }
+    if (opts.dbg) console.log('[cut] висячих узлов убрано', looseVerts);
+
     const openLeft = rimScan().rim.length;
     if (openLeft) {
       /* остались дырки — сшивка не сошлась: откатываемся целиком */

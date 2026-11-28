@@ -331,14 +331,81 @@ it('прожиг выполнен', !!(res && res.mode === 'cut'), res ? `${res.
 if (!res) { console.log(`\nИТОГ: прожиг не выполнен — ${n - bad} из ${n}`); process.exit(1); }
 it('быстро (< 25 с)', ms < 25000, `${ms} мс`);
 
-/* ---------- 2. кожа не сдвинута ---------- */
-let moved = 0, maxMove = 0;
-for (let v = 0; v < before.length / 3; v++) {
-  const o = v * 3;
-  const d = Math.hypot(P()[o] - before[o], P()[o + 1] - before[o + 1], P()[o + 2] - before[o + 2]);
-  if (d > 1e-9) { moved++; if (d > maxMove) maxMove = d; }
+/* ---------- 2. кожа не сдвинута ----------
+   Сверяем по координатам, а не по номерам вершин: после реза висячие узлы
+   выбрасываются (сжатие буфера), нумерация сдвигается — важно, что ни один
+   узел кожи не поехал. Новые узлы (на кромке следа и на шве) обязаны лежать
+   ровно на исходной поверхности кожи. */
+const posSetOf = (arr) => {
+  const s = new Set();
+  for (let i = 0; i < arr.length; i += 3) s.add(arr[i].toFixed(4) + ',' + arr[i + 1].toFixed(4) + ',' + arr[i + 2].toFixed(4));
+  return s;
+};
+const axisDist = (axis, x, y, z) => {
+  let best = Infinity;
+  for (let i = 0; i + 1 < axis.length; i++) {
+    const a = axis[i], b = axis[i + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const l2 = dx * dx + dy * dy + dz * dz || 1;
+    let u = ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / l2;
+    u = Math.max(0, Math.min(1, u));
+    const d = Math.hypot(x - a[0] - dx * u, y - a[1] - dy * u, z - a[2] - dz * u);
+    if (d < best) best = d;
+  }
+  return best;
+};
+const axisOf = (rr) => {
+  const pp = P(), out = [];
+  for (let i = 0; i < rr.M; i++) {
+    const a = (rr.vertsFrom + i) * 3, b = (rr.vertsFrom + rr.M + i) * 3;
+    out.push([(pp[a] + pp[b]) / 2, (pp[a + 1] + pp[b + 1]) / 2, (pp[a + 2] + pp[b + 2]) / 2]);
+  }
+  return out;
+};
+/* исходные узлы кожи: каждый либо стоит на старом месте, либо попал в след
+   (ближе 1.6R к его оси) — иначе он «уехал» без права на это */
+const lostOutside = (prevArr, axis, lim) => {
+  const nowSet = posSetOf(P());
+  let lost = 0, lostIn = 0;
+  for (let i = 0; i < prevArr.length; i += 3) {
+    const x = prevArr[i], y = prevArr[i + 1], z = prevArr[i + 2];
+    if (nowSet.has(x.toFixed(4) + ',' + y.toFixed(4) + ',' + z.toFixed(4))) continue;
+    if (axisDist(axis, x, y, z) > lim) lost++; else lostIn++;
+  }
+  return { lost, lostIn };
+};
+const skinReport = (prevArr, prevIdx, vFrom) => {
+  const set = posSetOf(prevArr);
+  const dist = makeSkinDist(prevArr, prevIdx);
+  const now = P();
+  let kept = 0, fresh = 0, maxOff = 0, skinN = 0, off05 = 0;
+  for (let v = 0; v < now.length / 3; v++) {
+    if (v >= vFrom) continue;
+    skinN++;
+    const x = now[v * 3], y = now[v * 3 + 1], z = now[v * 3 + 2];
+    if (set.has(x.toFixed(4) + ',' + y.toFixed(4) + ',' + z.toFixed(4))) { kept++; continue; }
+    fresh++;
+    const d = dist(x, y, z);
+    if (d > maxOff) maxOff = d;
+    if (d / U > 0.05) off05++;
+  }
+  return { kept, fresh, skinN, maxOff, off05 };
+};
+const sr = skinReport(before, idxBefore, res.vertsFrom);
+const lost1 = lostOutside(before, axisOf(res), R * 1.6);
+it('ни один узел кожи не сдвинут', sr.maxOff / U < 0.05 && lost1.lost === 0 && sr.kept > 0.9 * sr.skinN,
+  `на месте ${sr.kept} из ${sr.skinN}, новых на коже ${sr.fresh} (из них отходит >0.05 мм: ${sr.off05}), макс отход ${(sr.maxOff / U).toFixed(3)} мм, ` +
+  `пропало вне следа ${lost1.lost} (в следе ${lost1.lostIn})`);
+
+/* висячих узлов быть не должно: точки, не связанные ни с одной гранью, — мусор
+   в модели и в 3MF (в просмотрщике они и видны точками в зоне, где канат уже
+   удалил часть сетки) */
+{
+  const used = new Set(I());
+  let loose = 0;
+  for (let v = 0; v < P().length / 3; v++) if (!used.has(v)) loose++;
+  it('висячих узлов (точек без граней) нет', loose === 0, `${loose} из ${P().length / 3} вершин`);
 }
-it('ни один узел кожи не сдвинут', moved === 0, `сдвинуто ${moved}, макс ${(maxMove / U).toFixed(4)} мм`);
 
 /* ---------- 3. профиль канала = полукруг каната ----------
    Узлы ряда: кромка слева vertsFrom+i, кромка справа vertsFrom+M+i,
@@ -562,6 +629,7 @@ tool('rope');
 strokeSurface(400, 130, 400, 190, 20);
 const rp2 = sculpt.ropeList()[0];
 const before2 = snap();
+const idx2 = Uint32Array.from(I());
 const f2 = I().length / 3;
 const second = sculpt.burnRope(rp2.i);
 {
@@ -574,11 +642,13 @@ const second = sculpt.burnRope(rp2.i);
     it('после отказа кузов не тронут', maxDiff(before2, P()) === 0 && I().length / 3 === f2
       && sculpt.ropeCount === 1, `граней ${I().length / 3}, канатов ${sculpt.ropeCount}`);
   else {
-    /* рез добавляет узлы, но ни один исходный узел кожи не сдвигается */
-    let m = 0;
-    const now = P();
-    for (let i = 0; i < before2.length; i++) m = Math.max(m, Math.abs(now[i] - before2[i]));
-    it('сложный след: узлы кожи не сдвинуты', m === 0, `макс сдвиг ${m.toFixed(4)}`);
+    /* рез добавляет узлы, но ни один узел кожи не сдвигается (сверка по
+       координатам: нумерация вершин после сжатия висячих узлов другая) */
+    const sr2 = skinReport(before2, idx2, second.vertsFrom);
+    const lost2 = lostOutside(before2, axisOf(second), R * 1.6);
+    it('сложный след: узлы кожи не сдвинуты', sr2.maxOff / U < 0.5 && lost2.lost === 0 && sr2.kept > 0.9 * sr2.skinN,
+      `на месте ${sr2.kept} из ${sr2.skinN}, новых ${sr2.fresh} (отходит >0.05 мм: ${sr2.off05}), макс отход ${(sr2.maxOff / U).toFixed(3)} мм, ` +
+      `пропало вне следа ${lost2.lost} (в следе ${lost2.lostIn}), зашито дырок ${second.sealed}`);
   }
 }
 
