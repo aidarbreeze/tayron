@@ -3354,27 +3354,27 @@ export function initSculpt(opts) {
       if (d < bestD) { bestD = d; start = i; }
     }
     const ringO = ring.slice(start).concat(ring.slice(0, start));
-    const uRing = uOf(ringO), uBowl = uOf(bowl);
+    const posOf = (v) => [src[v * 3], src[v * 3 + 1], src[v * 3 + 2]];
+    const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
     const patchStart = liveIndex.length / 3;
-    /* 5) лента между кромкой кожи и кромкой канала: два замкнутых обхода,
-       оба монотонны по длине дуги — сшиваем «молнией» */
+    /* 5) лента между кромкой кожи и кромкой канала: два замкнутых обхода
+       сшиваем «молнией» ПО БЛИЗОСТИ, а не по доле длины дуги — на грубой
+       панели (стекло: 43 узла петли) шаги дуг несоизмеримы, и молния по длине
+       шла накрест, давая десятки дефектов и лепестки. Оба обхода всё равно
+       монотонны, поэтому накрест пойти не могут. */
     const nA = ringO.length, nB = bowl.length;
     let ia = 0, ib = 0;
     const faces0 = extraFaces.length;
-    while (ia < nA || ib < nB) {
-      const na = (ia + 1) % nA, nb = (ib + 1) % nB;
-      const uaNext = ia + 1 >= nA ? uRing[na] + 1 : uRing[na];
-      const ubNext = ib + 1 >= nB ? uBowl[nb] + 1 : uBowl[nb];
-      const uaNow = ia >= nA ? 1 : uRing[ia];
-      const ubNow = ib >= nB ? 1 : uBowl[ib];
-      if (ib >= nB || (ia < nA && uaNext <= ubNext)) {
-        pushFace(ringO[ia], ringO[na], bowl[ib % nB]);
-        ia++;
-      } else {
-        pushFace(ringO[ia % nA], bowl[nb], bowl[ib]);
-        ib++;
-      }
+    const A_ = (i) => posOf(ringO[i % nA]);
+    const B_ = (j) => posOf(bowl[j % nB]);
+    while (ia < nA - 1 || ib < nB - 1) {
+      if (ib >= nB - 1) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; continue; }
+      if (ia >= nA - 1) { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; continue; }
+      const dA = dist3(A_(ia + 1), B_(ib));
+      const dB = dist3(A_(ia), B_(ib + 1));
+      if (dA <= dB) { pushFace(ringO[ia], ringO[ia + 1], bowl[ib]); ia++; }
+      else { pushFace(ringO[ia], bowl[ib + 1], bowl[ib]); ib++; }
     }
     const beltFaces = (extraFaces.length - faces0) / 3;
 
@@ -3551,6 +3551,12 @@ export function initSculpt(opts) {
       const cc = checkMesh(buildTopology(pos, idx), idx, pos, U);
       return cc.watertight ? 0 : cc.openEdges + cc.nonManifold + cc.flipEdges + cc.degenerate;
     };
+    if (opts.dbg) {
+      const dns = ring.map(v => P(v).dn).sort((a, b) => a - b);
+      console.log('[cut] петля', ring.length, 'станций', M, 'лента', beltFaces,
+        'удалено', removedFaces, 'dn кромки от', (dns[0] / U).toFixed(2), 'до', (dns[dns.length - 1] / U).toFixed(2),
+        'медиана', (dns[dns.length >> 1] / U).toFixed(2), 'мм');
+    }
     const openLeft = rimScan().rim.length;
     if (openLeft) {
       /* остались дырки — сшивка не сошлась: откатываемся целиком */
@@ -3561,8 +3567,15 @@ export function initSculpt(opts) {
     const welded = 0;
     const oriented = orientMesh();
     const windFaults = meshFaults();
-    if (windFaults)
-      return { ok: false, why: `шов кожи и канала не сошёлся (${windFaults} дефектов сетки)` };
+    if (windFaults) {
+      /* грубая отдельная панель (стекло, накладка): на петле из десятков
+         узлов шов не сходится в принципе — говорим это прямо, а не «дефекты» */
+      const coarse = ring.length < 2.2 * M;
+      return { ok: false, why: coarse
+        ? `панель слишком грубая для прожига (кромка ${ring.length} узлов на ${M} станций) — ` +
+          'проведите канат по кузовной панели'
+        : `шов кожи и канала не сошёлся (${windFaults} дефектов сетки)` };
+    }
 
     /* orientMesh выровнял обход ВСЕХ граней по соседям, поэтому отдельный
        разворот патча больше не нужен: он ломал согласованность (стенд ловил
