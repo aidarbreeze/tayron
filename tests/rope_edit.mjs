@@ -125,9 +125,9 @@ const dragTo = (from, to, steps = 8) => {
   }
   (canvas._ev.pointerup || []).forEach(f => f(ev(s1[0], s1[1])));
 };
-/* расстояние от точки до поверхности кузова: сетка по граням + точное
-   расстояние до треугольника (независимая проверка «канат лежит на гранях») */
-const surfDist = (() => {
+/* где поверхность кузова рядом: ближайшая точка грани, расстояние до неё и
+   знак (плюс — снаружи). Считаем честно по граням, с сеткой по центрам. */
+const nearSurf = (() => {
   const pos = P(), idx = I();
   const nf = idx.length / 3, cell = 3 * 14.706;
   const grid = new Map();
@@ -176,127 +176,150 @@ const surfDist = (() => {
         }
       }
     }
-    return Math.hypot(p[0] - qx, p[1] - qy, p[2] - qz);
+    /* нормаль грани наружу (обход кузова даёт положительный объём) */
+    let nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+    const d = Math.hypot(p[0] - qx, p[1] - qy, p[2] - qz);
+    const sg = ((p[0] - qx) * nx + (p[1] - qy) * ny + (p[2] - qz) * nz) < 0 ? -1 : 1;
+    return { d, s: d * sg };
   };
   return (p) => {
     const gx = Math.floor(p[0] / cell), gy = Math.floor(p[1] / cell), gz = Math.floor(p[2] / cell);
-    let best = Infinity;
+    let best = { d: Infinity, s: Infinity };
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
       const arr = grid.get(key(gx + a, gy + b, gz + c));
       if (!arr) continue;
-      for (const f of arr) { const d = tri(p, f); if (d < best) best = d; }
+      for (const f of arr) { const r = tri(p, f); if (r.d < best.d) best = r; }
     }
     return best;
   };
 })();
-const onSurface = (rp) => {
-  const path = sculpt.ropePath(rp);
-  let okN = 0, worst = 0;
+const surfDist = (p) => nearSurf(p).d;
+
+/* канат снаружи кузова? считаем знак по каждой точке пути */
+const clearance = (path) => {
+  let minS = Infinity, maxOut = 0;
   for (const p of path) {
-    const e = surfDist(p);
-    if (e / U <= 0.05) okN++;
-    if (e > worst) worst = e;
+    const r = nearSurf(p);
+    if (r.s < minS) minS = r.s;
+    if (r.d > maxOut) maxOut = r.d;
   }
-  return { share: okN / path.length, worst: worst / U };
+  return { minS: minS / U, maxOut: maxOut / U };
 };
+const drift = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) { const d = Math.abs(a[i] - b[i]); if (d > m) m = d; } return m; };
+const pathLen = (p) => { let s = 0; for (let i = 1; i < p.length; i++) s += near(p[i], p[i - 1]); return s; };
 
 reset(); tool('rope');
 const posBefore = snap();
 const fBefore = I().length / 3;
 
-/* ---------- 1. канат по двум точкам ---------- */
+/* ---------- 1. канат по двум точкам: самостоятельный элемент ---------- */
+const A = down(-120, 300), B = down(-20, 300);
 {
   sculpt.setRope2Mode(true);
-  const A = down(-120, 300), B = down(-20, 300);
   clickAt(A);
   clickAt(B);
-  const list = sculpt.ropeList();
-  const rp = list.length ? list[0] : null;
-  it('1. по 2 точкам: канат построен', !!rp && rp.len > 0, rp ? `${(rp.len / U).toFixed(1)} мм, точек ${sculpt.ropePath(0).length}` : 'нет каната');
-  if (rp) {
-    const path = sculpt.ropePath(0);
-    const e0 = near(path[0], A) / U, e1 = near(path[path.length - 1], B) / U;
-    const chord = near(A, B) / U;
-    it('2. концы встали в нажатые точки', e0 < 1.5 && e1 < 1.5,
-      `отклонение ${e0.toFixed(2)} / ${e1.toFixed(2)} мм`);
-    it('3. путь лёг по граням, а не по хорде', Math.abs(rp.len / U - chord) < chord * 0.35,
-      `длина ${(rp.len / U).toFixed(1)} мм против хорды ${chord.toFixed(1)} мм`);
-    const os = onSurface(0);
-    it('4. все точки каната на поверхности кузова', os.share > 0.99,
-      `на гранях ${(os.share * 100).toFixed(0)} %, худшая ${os.worst.toFixed(3)} мм`);
-    it('5. кузов не тронут', I().length / 3 === fBefore && maxDiff(posBefore, P()) === 0,
-      `граней ${I().length / 3}, сдвиг ${maxDiff(posBefore, P())}`);
-  }
   sculpt.setRope2Mode(false);
+  const rp = sculpt.ropeList()[0];
+  const path = sculpt.ropePath(0);
+  it('1. по 2 точкам: канат построен', !!rp && path.length > 2,
+    rp ? `${(pathLen(path) / U).toFixed(1)} мм, точек ${path.length}` : 'каната нет');
+  const e0 = near(path[0], A) / U, e1 = near(path[path.length - 1], B) / U;
+  it('2. концы встали в нажатые точки', e0 < 1.5 && e1 < 1.5, `отклонение ${e0.toFixed(2)} / ${e1.toFixed(2)} мм`);
+  const chord = near(A, B);
+  it('3. канат — свой объект: прямой между точками, а не развёртка по граням',
+    pathLen(path) / chord < 1.35, `длина ${(pathLen(path) / U).toFixed(1)} мм против хорды ${(chord / U).toFixed(1)} мм`);
+  const cl = clearance(path);
+  it('4. канат не провалился в кузов', cl.minS > -0.05,
+    `ближайшая точка ${cl.minS.toFixed(2)} мм от кожи (плюс — снаружи), самая дальняя ${cl.maxOut.toFixed(1)} мм`);
+  it('5. кузов не тронут', I().length / 3 === fBefore && drift(P(), posBefore) === 0, `граней ${I().length / 3}, сдвиг ${drift(P(), posBefore)}`);
 }
 
-/* ---------- 2. удлинить конец ---------- */
+/* ---------- ручки правки ---------- */
+const startP = sculpt.ropePath(0)[0];
+const endP = sculpt.ropePath(0)[sculpt.ropePath(0).length - 1];
 {
-  const path0 = sculpt.ropePath(0).map(q => q.slice());
-  const len0 = sculpt.ropeLength ? sculpt.ropeLength(0) : path0.reduce((a, q, i) => i ? a + near(q, path0[i - 1]) : 0, 0);
-  const endP = path0[path0.length - 1];
-  const startP = path0[0];
-  const target = down(60, 230);
   sculpt.setRopeEditMode(true);
-  const handles = sculpt.ropeHandles();
-  it('6. ручки правки: начало, середина, конец', !!handles && handles.length === 3 &&
-    near(handles[0], startP) < 6 * U && near(handles[2], endP) < 6 * U && near(handles[1], startP) > 2 * U,
-    handles ? `три ручки над канатом (${handles.map(h => near(h, startP) / U).map(x => x.toFixed(1)).join(' / ')} мм от начала)` : 'ручек нет');
-  dragTo(endP, target, 10);
-  const after = sculpt.ropePath(0);
-  const len1 = after.reduce((a, q, i) => i ? a + near(q, after[i - 1]) : 0, 0);
-  const endNew = after[after.length - 1];
-  it('7. конец удлинил канат', len1 / U > len0 / U + 15,
-    `${(len0 / U).toFixed(1)} → ${(len1 / U).toFixed(1)} мм`);
-  it('8. удлинённый конец дошёл до цели', near(endNew, target) / U < 3,
-    `мимо цели ${(near(endNew, target) / U).toFixed(2)} мм`);
-  it('9. начало каната не съехало', near(after[0], startP) / U < 0.5,
-    `сдвиг ${(near(after[0], startP) / U).toFixed(3)} мм`);
-  const os = onSurface(0);
-  it('10. удлинённый канат весь на гранях', os.share > 0.99, `на гранях ${(os.share * 100).toFixed(0)} %, худшая ${os.worst.toFixed(3)} мм`);
-  it('11. кузов по-прежнему не тронут', I().length / 3 === fBefore && maxDiff(posBefore, P()) === 0,
-    `граней ${I().length / 3}`);
+  const h = sculpt.ropeHandles();
+  it('6. ручки правки: начало, середина, конец', !!h && h.length === 3 &&
+    near(h[0], startP) < 6 * U && near(h[2], endP) < 6 * U,
+    h ? `три ручки над канатом (${(near(h[0], startP) / U).toFixed(1)} / ${(near(h[2], endP) / U).toFixed(1)} мм от концов)` : 'ручек нет');
+  sculpt.setRopeEditMode(false);
 }
 
-/* ---------- 3. сдвинуть отдельную часть ---------- */
+/* ---------- 2. канат едет как отдельный объект ---------- */
 {
-  const path0 = sculpt.ropePath(0).map(q => q.slice());
-  const n = path0.length;
-  const mid = path0[n >> 1];
-  const nrm = sculpt.ropeNormals(0)[n >> 1];
-  const len0 = path0.reduce((a, q, i) => i ? a + near(q, path0[i - 1]) : 0, 0);
-  /* тянем середину вбок: поперёк каната, вдоль поверхности */
-  const dir = (() => {
-    const a = path0[n >> 1], b = path0[(n >> 1) + 3] || path0[n - 1];
-    let t = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    const tl = Math.hypot(...t); t = t.map(x => x / (tl || 1));
-    const d = t[0] * nrm[0] + t[1] * nrm[1] + t[2] * nrm[2];
-    let s = [t[0] - nrm[0] * d, t[1] - nrm[1] * d, t[2] - nrm[2] * d];
-    const sl = Math.hypot(...s); s = s.map(x => x / (sl || 1));
-    /* поворот на 90° в плоскости поверхности */
-    return [s[1] * nrm[2] - s[2] * nrm[1], s[2] * nrm[0] - s[0] * nrm[2], s[0] * nrm[1] - s[1] * nrm[0]];
-  })();
-  const shift = 9 * U;
-  const target = [mid[0] + dir[0] * shift, mid[1] + dir[1] * shift, mid[2] + dir[2] * shift];
-  dragTo(mid, target, 10);
-  const after = sculpt.ropePath(0);
-  let toTarget = Infinity;
-  for (const q of after) toTarget = Math.min(toTarget, near(q, target));
-  const len1 = after.reduce((a, q, i) => i ? a + near(q, after[i - 1]) : 0, 0);
-  it('12. часть пути ушла за курсором', toTarget / U < 4 && near(after[after.length >> 1], mid) / U > 2,
-    `до курсора ${(toTarget / U).toFixed(2)} мм, середина сдвинута на ${(near(after[after.length >> 1], mid) / U).toFixed(1)} мм`);
-  it('13. концы при этом на месте', near(after[0], path0[0]) / U < 0.5 &&
-    near(after[after.length - 1], path0[n - 1]) / U < 0.5,
-    `начало ${(near(after[0], path0[0]) / U).toFixed(3)} мм, конец ${(near(after[after.length - 1], path0[n - 1]) / U).toFixed(3)} мм`);
-  it('14. длина изменилась умеренно', Math.abs(len1 - len0) / len0 < 0.25,
-    `${(len0 / U).toFixed(1)} → ${(len1 / U).toFixed(1)} мм`);
-  const os = onSurface(0);
-  it('15. сдвинутая часть снова на гранях', os.share > 0.99, `на гранях ${(os.share * 100).toFixed(0)} %, худшая ${os.worst.toFixed(3)} мм`);
-  it('16. кузов не изменился', I().length / 3 === fBefore && maxDiff(posBefore, P()) === 0,
-    `граней ${I().length / 3}`);
+  sculpt.setRopeMoveMode(true);
+  const p0 = sculpt.ropePath(0);
+  const mid = p0[p0.length >> 1];
+  const len0 = pathLen(p0);
+  dragTo(mid, [mid[0], mid[1] + 7 * U, mid[2]], 10);          // поднять над кузовом
+  const p1 = sculpt.ropePath(0);
+  const cl = clearance(p1);
+  const grow = Math.abs(pathLen(p1) / len0 - 1) * 100;
+  it('7. канат едет как отдельный объект и отрывается от кузова',
+    cl.minS > 1 && grow < 3, `весь канат над кожей (ближайшая точка ${cl.minS.toFixed(1)} мм), ` +
+    `длина изменилась на ${grow.toFixed(1)} %`);
+  /* теперь вниз — прямо в кузов: он должен лечь на кожу, а не провалиться */
+  const mid2 = p1[p1.length >> 1];
+  dragTo(mid2, [mid2[0], mid2[1] - 14 * U, mid2[2]], 10);
+  const p2 = sculpt.ropePath(0);
+  const cl2 = clearance(p2);
+  it('8. канат не проваливается в кузов при перемещении', cl2.minS > -0.05,
+    `ближайшая точка ${cl2.minS.toFixed(2)} мм от кожи, точек пути ${p2.length}`);
+  sculpt.setRopeMoveMode(false);
 }
 
-/* ---------- 4. режимы не спорят друг с другом ---------- */
+/* ---------- 3. удлиняем конец ---------- */
+const target = down(60, 230);
+{
+  sculpt.setRopeEditMode(true);
+  const p0 = sculpt.ropePath(0);
+  const len0 = pathLen(p0);
+  dragTo(p0[p0.length - 1], target, 10);
+  const p1 = sculpt.ropePath(0);
+  const len1 = pathLen(p1);
+  it('9. конец удлинил канат', len1 > len0 * 1.3, `${(len0 / U).toFixed(1)} → ${(len1 / U).toFixed(1)} мм`);
+  let toTarget = Infinity;
+  for (const q of p1) toTarget = Math.min(toTarget, near(q, target));
+  it('10. удлинённый конец дошёл до цели', toTarget / U < 3, `мимо цели ${(toTarget / U).toFixed(2)} мм`);
+  const ds = near(p1[0], p0[0]) / U;
+  it('11. начало каната не съехало', ds < 0.1, `сдвиг ${ds.toFixed(3)} мм`);
+  const cl = clearance(p1);
+  it('12. удлинённый канат не провалился в кузов', cl.minS > -0.05, `ближайшая точка ${cl.minS.toFixed(2)} мм`);
+  sculpt.setRopeEditMode(false);
+}
+
+/* ---------- 4. сдвигаем часть пути ---------- */
+{
+  sculpt.setRopeEditMode(true);
+  const p0 = sculpt.ropePath(0);
+  const len0 = pathLen(p0);
+  const mid = p0[p0.length >> 1];
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+  const tgt = [mid[0] + (right.x * 8 + up.x * 5) * U, mid[1] + (right.y * 8 + up.y * 5) * U, mid[2] + (right.z * 8 + up.z * 5) * U];
+  dragTo(mid, tgt, 10);
+  const p1 = sculpt.ropePath(0);
+  let toTgt = Infinity;
+  for (const q of p1) toTgt = Math.min(toTgt, near(q, tgt));
+  it('13. часть пути ушла за курсором', toTgt / U < 2.5 && near(p1[p1.length >> 1], mid) / U > 2,
+    `до курсора ${(toTgt / U).toFixed(2)} мм, середина сдвинута на ${(near(p1[p1.length >> 1], mid) / U).toFixed(1)} мм`);
+  const ends = Math.max(near(p1[0], p0[0]), near(p1[p1.length - 1], p0[p0.length - 1])) / U;
+  it('14. концы при этом на месте', ends < 0.3, `начало ${(near(p1[0], p0[0]) / U).toFixed(3)} мм, ` +
+    `конец ${(near(p1[p1.length - 1], p0[p0.length - 1]) / U).toFixed(3)} мм`);
+  const grow = pathLen(p1) / len0;
+  it('15. длина изменилась умеренно', grow < 1.6, `${(len0 / U).toFixed(1)} → ${(pathLen(p1) / U).toFixed(1)} мм`);
+  const cl = clearance(p1);
+  it('16. сдвинутая часть не провалилась в кузов', cl.minS > -0.05, `ближайшая точка ${cl.minS.toFixed(2)} мм`);
+  sculpt.setRopeEditMode(false);
+}
+
+/* ---------- 5. кузов за всю правку не изменился ---------- */
+it('17. кузов не изменился ни на одну вершину', I().length / 3 === fBefore && drift(P(), posBefore) < 1e-6,
+  `граней ${I().length / 3} (было ${fBefore}), сдвиг вершин ${drift(P(), posBefore).toFixed(3)}`);
+
+/* ---------- 6. режимы и отказ ---------- */
 {
   sculpt.setRopeMoveMode(false); sculpt.setRopeEditMode(false); sculpt.setRope2Mode(false);
   sculpt.setRope2Mode(true);
@@ -306,21 +329,14 @@ const fBefore = I().length / 3;
   sculpt.setRopeMoveMode(true);
   const s3 = sculpt.ropeMoveMode && !sculpt.rope2Mode && !sculpt.ropeEditMode;
   sculpt.setRopeMoveMode(false); sculpt.setRopeEditMode(false); sculpt.setRope2Mode(false);
-  it('17. режимы каната взаимоисключающие', s1 && s2 && s3,
-    '2 точки / правка / двигать включаются строго по одному');
+  it('18. режимы каната взаимоисключающие', s1 && s2 && s3, '2 точки / правка / двигать включаются строго по одному');
 }
-
-/* ---------- 5. короткий отрезок по 2 точкам отклоняется честно ---------- */
 {
-  reset(); tool('rope');
-  sculpt.setRope2Mode(true);
-  const A = down(-120, 300), B = down(-119, 300);
-  clickAt(A); clickAt(B);
-  it('18. слишком близкие точки — отказ', sculpt.ropeCount === 0, info().slice(0, 90));
-  sculpt.setRope2Mode(false);
+  const before = sculpt.ropeList().length;
+  const rp = sculpt.ropeBy2Points(A, down(-119, 300), 2.5);
+  it('19. слишком близкие точки — отказ', !rp && sculpt.ropeList().length === before,
+    'на 0.2 мм канат не строится: «нажмите подальше, хотя бы на четыре радиуса»');
 }
-
-/* ---------- 6. кнопки панели включают режимы и сам инструмент ---------- */
 {
   reset();
   els['sc-rope-2pt'].click();
@@ -331,9 +347,9 @@ const fBefore = I().length / 3;
   const b3 = sculpt.ropeMoveMode && !sculpt.ropeEditMode;
   els['sc-rope-move'].click();
   sculpt.setRope2Mode(false); sculpt.setRopeEditMode(false);
-  it('19. кнопки «② По 2 точкам» и «✥ Правка» включают инструмент каната', b1 && b2 && b3,
+  it('20. кнопки «② По 2 точкам» и «✥ Правка» включают инструмент каната', b1 && b2 && b3,
     'нажатие кнопки включает нужный режим и сам канат');
 }
 
 console.log(`\nИТОГ «правка каната»: ${n - bad} из ${n} проверок зелёные, провалов ${bad}`);
-if (bad) process.exit(1);
+process.exit(bad ? 1 : 0);

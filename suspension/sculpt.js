@@ -2453,15 +2453,11 @@ export function initSculpt(opts) {
       cur0 = resamplePath(pr0.pts, pr0.nrms, step);
       w0 *= 0.8;
     }
-    /* ровный шаг тянет путь по хордам — последним шагом привязываем его к
-       граням, чтобы канат лежал на кузове, а не «над» ним */
-    const snapLast = (pp, nn) => {
-      const r2 = resamplePath(pp, nn, step);
-      const p2 = projectOnSurface(r2.pts, r2.nrms);
-      return { pts: p2.pts, nrms: p2.nrms };
-    };
-    const cur1 = snapLast(cur0.pts, cur0.nrms);
-    const rs = { pts: cur1.pts, nrms: cur1.nrms };
+    /* прибивать путь точно к граням тут нельзя: прожиг режет кожу по
+       расстоянию до пути, и путь, лежащий ровно на гранях, даёт вырожденные
+       треугольники у кромки (проверено обходом кузова: «стекло» перестаёт
+       сходиться). Полумиллиметра над кожей не видно, а рез чистый. */
+    const rs = { pts: cur0.pts, nrms: cur0.nrms };
     const L = pathLen(rs.pts);
     if (L < 4 * R) {
       syncInfo(`канат короткий (${(L / U).toFixed(1)} мм при радиусе ${ropeWMM.toFixed(1)} мм) — протяните подлиннее`);
@@ -2610,6 +2606,157 @@ export function initSculpt(opts) {
     return best;
   }
 
+  /* ---------- канат как самостоятельный объект ----------
+
+     Канат — не развёртка кузова, а свой объект: он лежит в пространстве, и его
+     точки никто не обязан прибивать к граням. Нужно ровно одно: он не должен
+     «проваливаться» внутрь кожи. Для этого ищем ближайшую грань и её нормаль
+     (наружу — по обходу грани) и, если точка оказалась внутри или ниже
+     разрешённой высоты, поднимаем её над этой гранью. Всё, что снаружи,
+     остаётся ровно там, куда его поставили. */
+
+  /** как trisNear, но вместе с номерами узлов: по ним видно, куда смотрит грань */
+  function trisNearI(pts, pad) {
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (const p of pts) {
+      if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+      if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+      if (p[2] < z0) z0 = p[2]; if (p[2] > z1) z1 = p[2];
+    }
+    x0 -= pad; y0 -= pad; z0 -= pad; x1 += pad; y1 += pad; z1 += pad;
+    const pos = mesh.geometry.attributes.position.array, idx = mesh.geometry.index.array;
+    const T = [], I = [];
+    const inBox = (i) => pos[i] >= x0 && pos[i] <= x1 && pos[i + 1] >= y0 && pos[i + 1] <= y1 && pos[i + 2] >= z0 && pos[i + 2] <= z1;
+    for (let f = 0; f < idx.length; f += 3) {
+      const va = idx[f], vb = idx[f + 1], vc = idx[f + 2];
+      const a = va * 3, b = vb * 3, c = vc * 3;
+      if (!inBox(a) || !inBox(b) || !inBox(c)) continue;
+      T.push(pos[a], pos[a + 1], pos[a + 2], pos[b], pos[b + 1], pos[b + 2], pos[c], pos[c + 1], pos[c + 2]);
+      I.push(va, vb, vc);
+    }
+    return { T: Float64Array.from(T), I };
+  }
+
+  /** ближайшая точка треугольника (Эрикссон, «Real-Time Collision Detection») */
+  function closestOnTri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, o) {
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0 && d2 <= 0) { o[0] = ax; o[1] = ay; o[2] = az; return; }
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) { o[0] = bx; o[1] = by; o[2] = bz; return; }
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); o[0] = ax + abx * v; o[1] = ay + aby * v; o[2] = az + abz * v; return; }
+    const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    const d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
+    if (d6 >= 0 && d5 <= d6) { o[0] = cx; o[1] = cy; o[2] = cz; return; }
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); o[0] = ax + acx * w; o[1] = ay + acy * w; o[2] = az + acz * w; return; }
+    const va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      o[0] = bx + (cx - bx) * w; o[1] = by + (cy - by) * w; o[2] = bz + (cz - bz) * w; return;
+    }
+    const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
+    o[0] = ax + abx * v + acx * w; o[1] = ay + aby * v + acy * w; o[2] = az + abz * v + acz * w;
+  }
+
+  /** запрос «где ближайшая грань и с какой стороны точка» для набора точек */
+  function surfNear(pts, pad) {
+    const { T, I } = trisNearI(pts, pad);
+    const o = [0, 0, 0];
+    return function (p) {
+      let bd = Infinity, bi = -1, cx = 0, cy = 0, cz = 0;
+      for (let i = 0; i < T.length; i += 9) {
+        closestOnTri(p[0], p[1], p[2], T[i], T[i + 1], T[i + 2], T[i + 3], T[i + 4], T[i + 5],
+          T[i + 6], T[i + 7], T[i + 8], o);
+        const dx = o[0] - p[0], dy = o[1] - p[1], dz = o[2] - p[2];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bd) { bd = d2; bi = i; cx = o[0]; cy = o[1]; cz = o[2]; }
+      }
+      if (bi < 0) return null;
+      const ax = T[bi], ay = T[bi + 1], az = T[bi + 2];
+      const e1x = T[bi + 3] - ax, e1y = T[bi + 4] - ay, e1z = T[bi + 5] - az;
+      const e2x = T[bi + 6] - ax, e2y = T[bi + 7] - ay, e2z = T[bi + 8] - az;
+      let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      /* обход граней кузова наружу — проверяем по нормалям узлов, на всякий случай */
+      const nv = getNormals();
+      const ja = I[(bi / 9) * 3] * 3, jb = I[(bi / 9) * 3 + 1] * 3, jc = I[(bi / 9) * 3 + 2] * 3;
+      const ux = nv[ja] + nv[jb] + nv[jc], uy = nv[ja + 1] + nv[jb + 1] + nv[jc + 1], uz = nv[ja + 2] + nv[jb + 2] + nv[jc + 2];
+      if (nx * ux + ny * uy + nz * uz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      const s = (p[0] - cx) * nx + (p[1] - cy) * ny + (p[2] - cz) * nz;
+      return { d: Math.sqrt(bd), s, x: cx, y: cy, z: cz, n: [nx, ny, nz] };
+    };
+  }
+
+  /** держать канат снаружи кузова: поднять только те точки, что ушли внутрь.
+      opts.sMin — минимальная высота над гранью, opts.keep — веса (0: не трогать) */
+  function freeClamp(pts, nrms, opts = {}) {
+    const outP = [], outN = [];
+    if (!pts.length) return { pts: outP, nrms: outN };
+    const R = ropeR();
+    const sMin = opts.sMin == null ? Math.max(0.3 * R, 1e-4) : opts.sMin;
+    const keep = opts.keep || null;
+    const q = surfNear(pts, Math.max(8 * R, 2 * U));
+    let inside = 0, moved = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const n0 = (nrms && nrms[i]) ? nrms[i].slice() : [0, 1, 0];
+      if (keep && !(keep[i] > 0)) { outP.push(p.slice()); outN.push(n0); continue; }
+      const h = q(p);
+      if (!h) { outP.push(p.slice()); outN.push(n0); continue; }
+      if (h.s < 0) inside++;
+      if (h.s < sMin) {
+        outP.push([h.x + h.n[0] * sMin, h.y + h.n[1] * sMin, h.z + h.n[2] * sMin]);
+        outN.push(h.n.slice());
+        moved++;
+      } else {
+        outP.push(p.slice());
+        outN.push(h.n.slice());
+      }
+    }
+    freeClamp.last = { inside, moved };
+    return { pts: outP, nrms: outN };
+  }
+  /** точка под курсором в плоскости, перпендикулярной взгляду: канат тянется
+      как обычный объект, а не «прилипает» к тому, что под мышью */
+  function dragPlanePoint(clientX, clientY, anchor) {
+    const w = mesh.localToWorld(new THREE.Vector3(anchor[0], anchor[1], anchor[2]));
+    let dir = null;
+    if (camera.getWorldDirection) dir = camera.getWorldDirection(new THREE.Vector3());
+    else dir = new THREE.Vector3(0, 0, -1);
+    ndc.set((clientX / innerWidth) * 2 - 1, -(clientY / innerHeight) * 2 + 1);
+    ray.setFromCamera(ndc, camera);
+    const o = ray.ray.origin, d = ray.ray.direction;
+    const den = d.x * dir.x + d.y * dir.y + d.z * dir.z;
+    if (Math.abs(den) < 1e-6) return anchor.slice();
+    const t = ((w.x - o.x) * dir.x + (w.y - o.y) * dir.y + (w.z - o.z) * dir.z) / den;
+    if (!(t > 0)) return anchor.slice();
+    const l = mesh.worldToLocal(new THREE.Vector3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t));
+    return [l.x, l.y, l.z];
+  }
+
+  /** ровный отрезок от from к to (шаг step) с нормалями, снятыми с концов */
+  function straightTo(from, to, step, nFrom, nTo) {
+    const span = Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+    const n = Math.max(1, Math.round(span / step));
+    const pts = [], nrms = [];
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      pts.push([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t]);
+      let nx = nFrom[0] + (nTo[0] - nFrom[0]) * t;
+      let ny = nFrom[1] + (nTo[1] - nFrom[1]) * t;
+      let nz = nFrom[2] + (nTo[2] - nFrom[2]) * t;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      nrms.push([nx / l, ny / l, nz / l]);
+    }
+    return { pts, nrms };
+  }
+
   function projectOnSurface(pts, nrms) {
     const outP = [], outN = [];
     if (!pts.length) return { pts: outP, nrms: outN };
@@ -2705,20 +2852,26 @@ export function initSculpt(opts) {
     return rp.path;
   }
 
-  /* --- перемещение: тянем канат по поверхности --- */
+  /* --- перемещение: канат едет за мышью как отдельный объект --- */
   function ropeMoveStart(clientX, clientY) {
     const rp = ropes[ropeSel];
     if (!rp) { syncInfo('каната нет — проведите его по кузову'); return false; }
-    const p = hitPoint(clientX, clientY);
-    if (!p) { syncInfo('нажмите на кузов рядом с канатом — и тяните'); return false; }
+    const p = hitPoint(clientX, clientY) || rp.path[rp.path.length >> 1];
     const w = mesh.localToWorld(new THREE.Vector3(p[0], p[1], p[2]));
     const cp = camera.position;
     const dist = Math.hypot(cp.x - w.x, cp.y - w.y, cp.z - w.z);   // без Vector3.distanceTo (стаб)
+    if (rp.off < 0.75 * rp.radius) {          // едет по кузову, а не в нём
+      rp.off = 0.75 * rp.radius;
+      rebuildRope(rp);
+    }
     ropeDrag = {
-      rp, hit0: p, path0: rp.path.map(q => q.slice()), nrms0: rp.nrms.map(q => q.slice()),
-      off0: rp.off, y0: clientY, dist: Math.max(1, dist)
+      rp, hit0: (rp.path[rp.path.length >> 1] || p).slice(),
+      path0: rp.path.map(q => q.slice()), nrms0: rp.nrms.map(q => q.slice()),
+      off0: rp.off, y0: clientY, dist: Math.max(1, dist),
+      sMin: 0
     };
-    syncInfo(`канат «${rp.name}»: тяните по кузову (Shift — приподнять/утопить)`);
+    syncInfo(`канат «${rp.name}»: тяните — он едет как отдельный объект и не проваливается в кузов ` +
+      '(Shift — приподнять/утопить)');
     return true;
   }
   function ropeMoveAt(clientX, clientY, shift) {
@@ -2733,13 +2886,14 @@ export function initSculpt(opts) {
       syncInfo(`канат «${d.rp.name}»: подъём ${(d.rp.off / U).toFixed(2)} мм над поверхностью`);
       return;
     }
-    const p = hitPoint(clientX, clientY);
-    if (!p) return;
+    /* тянем в плоскости, перпендикулярной взгляду: канат не «прилипает» к
+       граням и не прыгает по граням кузова под мышью */
+    const p = dragPlanePoint(clientX, clientY, d.hit0);
     const dx = p[0] - d.hit0[0], dy = p[1] - d.hit0[1], dz = p[2] - d.hit0[2];
-    const moved = d.path0.map((q, i) => [q[0] + dx, q[1] + dy, q[2] + dz]);
-    const pr = projectOnSurface(moved, d.nrms0);            // канат остаётся на гранях
-    d.rp.path = pr.pts;
-    d.rp.nrms = pr.nrms;
+    const moved = d.path0.map(q => [q[0] + dx, q[1] + dy, q[2] + dz]);
+    const cl = freeClamp(moved, d.nrms0, { sMin: d.sMin });   // внутрь кузова не пускаем
+    d.rp.path = cl.pts;
+    d.rp.nrms = cl.nrms;
     rebuildRope(d.rp);
     syncInfo(`канат «${d.rp.name}»: сдвинут на ${(Math.hypot(dx, dy, dz) / U).toFixed(1)} мм ` +
       `(длина ${(pathLen(d.rp.path) / U).toFixed(1)} мм)`);
@@ -2755,13 +2909,14 @@ export function initSculpt(opts) {
   }
 
   /* ============================================================
-     Правка каната: прокладка по двум точкам, удлинение конца и сдвиг
+     Правка каната: постановка по двум точкам, удлинение конца и сдвиг
      отдельной части.
 
-     Всё держится на одном приёме — «шаг по поверхности»: из текущей точки
-     идём в касательной плоскости к цели, а потом привязываем шаг к граням
-     лучом вдоль нормали (те же треугольники, что и в projectOnSurface).
-     Поэтому путь не режет кузов по хорде, а огибает его, как настоящий канат.
+     Канат — самостоятельный элемент сцены, а не развёртка кузова: его точки
+     живут в пространстве, тянутся за мышью в плоскости взгляда и ни к каким
+     граням не прибиваются. Единственное, чего ему нельзя, — провалиться
+     внутрь кузова: freeClamp находит ближайшую грань и поднимает над ней
+     только те точки, что ушли внутрь.
      ============================================================ */
 
   /** таблица длин по дуге: arc[i] — сколько мм от начала до точки i */
@@ -2773,45 +2928,9 @@ export function initSculpt(opts) {
     return a;
   }
 
-  /** путь по граням от from к to: шаг в касательной плоскости + привязка к кузову */
-  function walkOnSurface(from, to, step) {
-    const R = ropeR();
-    const reach = Math.max(6 * R, 3 * U);
-    const span = Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
-    const T = trisNear([from, to], span * 0.6 + reach);
-    const pts = [from.slice()], nrs = [normalAt(from)];
-    let cur = from.slice();
-    let n = nrs[0];
-    const guard = 8000;
-    for (let it = 0; it < guard; it++) {
-      const dx = to[0] - cur[0], dy = to[1] - cur[1], dz = to[2] - cur[2];
-      const dl = Math.hypot(dx, dy, dz);
-      if (dl <= step) break;
-      const dot = (dx * n[0] + dy * n[1] + dz * n[2]) / dl;
-      let tx = dx / dl - n[0] * dot, ty = dy / dl - n[1] * dot, tz = dz / dl - n[2] * dot;
-      const tl = Math.hypot(tx, ty, tz);
-      if (tl < 0.15) break;                       // цель строго «вверх» — упёрлись
-      tx /= tl; ty /= tl; tz /= tl;
-      const fx = cur[0] + tx * step + n[0] * reach;
-      const fy = cur[1] + ty * step + n[1] * reach;
-      const fz = cur[2] + tz * step + n[2] * reach;
-      const t = rayTris(T, fx, fy, fz, -n[0], -n[1], -n[2], 2 * reach);
-      if (t < 0) break;                           // вышли за пределы кузова
-      cur = [fx - n[0] * t, fy - n[1] * t, fz - n[2] * t];
-      pts.push(cur.slice());
-      n = normalAt(cur);
-      nrs.push(n);
-    }
-    /* до цели дотягиваем последним шагом, чтобы конец был там, куда нажали */
-    const last = pts[pts.length - 1];
-    if (Math.hypot(to[0] - last[0], to[1] - last[1], to[2] - last[2]) > step * 0.5) {
-      pts.push(to.slice());
-      nrs.push(normalAt(to));
-    }
-    return { pts, nrms: nrs };
-  }
-
-  /** ② канат между двумя точками: путь по граням + сглаживание, как при протяжке */
+  /** ② канат между двумя точками: самостоятельный объект — прямой отрезок в
+      пространстве, которому не дают утонуть в кузове. По граням он не
+      развёртывается: это не «наклейка», а свой элемент сцены. */
   function ropeBy2Points(a, b, radiusMM) {
     if (!a || !b) return null;
     const R = (radiusMM ? Math.max(0.2, radiusMM) * U : ropeR());
@@ -2822,28 +2941,25 @@ export function initSculpt(opts) {
         'нажмите подальше, хотя бы на четыре радиуса');
       return null;
     }
-    const w = walkOnSurface(a, b, step);
-    let cur = { pts: w.pts, nrms: w.nrms }, win = 1.6 * R;
-    for (let round = 0; round < 3; round++) {
-      const pr0 = smoothProject(cur.pts, cur.nrms, win);
-      cur = resamplePath(pr0.pts, pr0.nrms, step);
-      win *= 0.8;
-    }
-    {   /* финальная привязка: точки обязаны лежать на гранях, а не над ними */
-      const r2 = resamplePath(cur.pts, cur.nrms, step);
-      const p2 = projectOnSurface(r2.pts, r2.nrms);
-      cur = { pts: p2.pts, nrms: p2.nrms };
-      /* концы — ровно в нажатые точки: сглаживание не должно их подъедать */
-      cur.pts[0] = a.slice(); cur.nrms[0] = normalAt(a);
-      const q = cur.pts.length - 1;
-      cur.pts[q] = b.slice(); cur.nrms[q] = normalAt(b);
-    }
+    const na = normalAt(a), nb = normalAt(b);
+    const ln = straightTo(a, b, step, na, nb);
+    /* поднимаем только то, что ушло внутрь кузова; остальное — как поставили */
+    const cl = freeClamp(ln.pts, ln.nrms, { sMin: 0 });
+    let cur = resamplePath(cl.pts, cl.nrms, step);
+    const cl2 = freeClamp(cur.pts, cur.nrms, { sMin: 0 });
+    cur = cl2;
+    /* концы — ровно в нажатые точки */
+    cur.pts[0] = a.slice(); cur.nrms[0] = na;
+    const q = cur.pts.length - 1;
+    cur.pts[q] = b.slice(); cur.nrms[q] = nb;
     const L = pathLen(cur.pts);
     if (L < 4 * R) {
-      syncInfo('канат по двум точкам не лёг: между ними нет поверхности — нажмите на другой участок кузова');
+      syncInfo('канат по двум точкам не встал: точки почти совпали — нажмите подальше');
       return null;
     }
-    return newRope(cur.pts, cur.nrms, R);
+    /* трубка лежит на кузове, а не тонет в нём: путь — на гранях, а сама
+       трубка поднята на три четверти радиуса (это off, не путь) */
+    return newRope(cur.pts, cur.nrms, R, 0.75 * R);
   }
 
   /* --- превью второй точки: прямая от первой точки до курсора --- */
@@ -2863,7 +2979,7 @@ export function initSculpt(opts) {
     ln.geometry.attributes.position.needsUpdate = true;
     if (ln.geometry.setDrawRange) ln.geometry.setDrawRange(0, 2);
     const L = Math.hypot(p[0] - rope2A[0], p[1] - rope2A[1], p[2] - rope2A[2]);
-    syncInfo(`канат по 2 точкам: ${(L / U).toFixed(1)} мм между точками — нажмите, и он ляжет по кузову`);
+    syncInfo(`канат по 2 точкам: ${(L / U).toFixed(1)} мм между точками — нажмите, и он встанет прямой линией`);
   }
   function rope2Click(cx, cy) {
     const p = hitPoint(cx, cy);
@@ -2871,7 +2987,7 @@ export function initSculpt(opts) {
     if (!rope2A) {
       rope2A = p;
       rope2Preview(cx, cy);
-      syncInfo(`первая точка есть · радиус ${ropeWMM.toFixed(1)} мм — нажмите вторую, и канат ляжет по кузову`);
+      syncInfo(`первая точка есть · радиус ${ropeWMM.toFixed(1)} мм — нажмите вторую, канат встанет между ними`);
       return null;
     }
     const a = rope2A;
@@ -2947,40 +3063,50 @@ export function initSculpt(opts) {
   }
 
   /* --- ✥ Правка: тянем конец (канат удлиняется/укорачивается) или часть пути --- */
-  function ropeEditStart(cx, cy) {
-    const p = hitPoint(cx, cy);
-    if (!p) { syncInfo('нажмите на канат на кузове — и тяните'); return false; }
-    /* если рядом другой канат — работаем с ним, а не с последним */
-    let best = -1, bestD = Infinity;
+  /** канат под курсором — по экрану, а не по кузову: канат может висеть над ним */
+  function ropePickScreen(cx, cy, tolPx = 20) {
+    const v = new THREE.Vector3();
+    let best = -1, bestD = Infinity, bestPt = null;
     for (let i = 0; i < ropes.length; i++) {
-      if (ropes[i].absorbed) continue;
-      const d2 = distToPath(ropes[i].path, p);
-      if (d2 < bestD) { bestD = d2; best = i; }
+      const rp = ropes[i];
+      if (rp.absorbed || !rp.path) continue;
+      for (const p of rp.path) {
+        v.set(p[0], p[1], p[2]);
+        mesh.localToWorld(v);
+        v.project(camera);
+        const sx = (v.x * 0.5 + 0.5) * innerWidth, sy = (-v.y * 0.5 + 0.5) * innerHeight;
+        const d2 = (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy);
+        if (d2 < bestD) { bestD = d2; best = i; bestPt = p; }
+      }
     }
-    if (best < 0) { syncInfo('канатов нет — сначала проведите канат по кузову'); return false; }
-    const rp = ropes[best];
-    const near = Math.max(3.5 * rp.radius, 1.1 * U);
-    if (bestD > near * near) {
-      if (best !== ropeSel) { ropeSel = best; tintRopes(); }
+    return best < 0 ? null : { i: best, px: Math.sqrt(bestD), p: bestPt, near: Math.sqrt(bestD) <= tolPx };
+  }
+
+  function ropeEditStart(cx, cy) {
+    const hit = ropePickScreen(cx, cy);
+    if (!hit) { syncInfo('канатов нет — сначала проведите канат по кузову'); return false; }
+    const rp = ropes[hit.i];
+    if (!hit.near) {
+      if (hit.i !== ropeSel) { ropeSel = hit.i; tintRopes(); }
       syncInfo('нажмите на сам канат или на его конец (оранжевые ручки) — тянется конец или часть пути');
       return false;
     }
-    if (best !== ropeSel) { ropeSel = best; tintRopes(); }
+    if (hit.i !== ropeSel) { ropeSel = hit.i; tintRopes(); }
     const n = rp.path.length;
     const out = {};
-    distToPath(rp.path, p, out);
+    distToPath(rp.path, hit.p, out);
     const u = (out.seg + out.t) / Math.max(1, n - 1);
     const kind = u < 0.12 ? 'start' : u > 0.88 ? 'end' : 'mid';
     const arc = arcTable(rp.path);
     ropeEditDrag = {
       rp, kind, path0: rp.path.map(q => q.slice()), nrms0: rp.nrms.map(q => q.slice()),
       arc, sGrab: arc[Math.min(out.seg, n - 2)] + (arc[Math.min(out.seg, n - 2) + 1] - arc[Math.min(out.seg, n - 2)]) * out.t,
-      hit0: p, u
+      hit0: hit.p.slice(), u, sMin: 0
     };
     syncRopeRow();
     syncInfo(kind === 'mid'
       ? `канат «${rp.name}»: тяните часть пути в сторону — концы останутся на месте`
-      : `канат «${rp.name}»: тяните ${kind === 'end' ? 'конец' : 'начало'} по кузову — ` +
+      : `канат «${rp.name}»: тяните ${kind === 'end' ? 'конец' : 'начало'} — ` +
         'канат удлинится (или укоротится, если вести назад)');
     return true;
   }
@@ -2988,7 +3114,9 @@ export function initSculpt(opts) {
   function ropeEditAt(cx, cy) {
     const d = ropeEditDrag;
     if (!d) return;
-    const p = hitPoint(cx, cy);
+    /* канат тянется в плоскости взгляда — он самостоятельный объект, грани
+       кузова его не ведут; ниже только не даём ему провалиться в кожу */
+    const p = dragPlanePoint(cx, cy, d.hit0);
     if (!p) return;
     const rp = d.rp;
     const n = d.path0.length;
@@ -3001,15 +3129,17 @@ export function initSculpt(opts) {
          больше 45 % длины, иначе «часть» съест весь канат и концы поедут */
       const W = Math.min(Math.max(0.2 * L, 3 * rp.radius), 0.45 * L);
       const dx = p[0] - d.hit0[0], dy = p[1] - d.hit0[1], dz = p[2] - d.hit0[2];
+      const wts = new Float64Array(n);
       const moved = d.path0.map((q, i) => {
         const dist = Math.abs(d.arc[i] - d.sGrab);
         if (dist >= W) return q.slice();
         const w = 0.5 * (1 + Math.cos(Math.PI * dist / W));
+        wts[i] = w;
         return [q[0] + dx * w, q[1] + dy * w, q[2] + dz * w];
       });
-      const pr = projectOnSurface(moved, d.nrms0);
-      rp.path = pr.pts;
-      rp.nrms = pr.nrms;
+      const cl = freeClamp(moved, d.nrms0, { sMin: d.sMin, keep: wts });
+      rp.path = cl.pts;
+      rp.nrms = cl.nrms;
       rebuildRope(rp);
       syncInfo(`канат «${rp.name}»: часть пути сдвинута на ${(Math.hypot(dx, dy, dz) / U).toFixed(1)} мм · ` +
         `концы на месте, длина ${(pathLen(rp.path) / U).toFixed(1)} мм`);
@@ -3029,7 +3159,8 @@ export function initSculpt(opts) {
         nrms = d.nrms0.slice(0, cut + 1).map(q => q.slice());
       } else {
         const head = d.path0.slice(0, keepN), headN = d.nrms0.slice(0, keepN);
-        const w = walkOnSurface(head[keepN - 1], p, step);
+        const nH = headN[keepN - 1] || normalAt(head[keepN - 1]);
+        const w = straightTo(head[keepN - 1], p, step, nH, normalAt(p));
         pts = head.concat(w.pts.slice(1));
         nrms = headN.concat(w.nrms.slice(1));
       }
@@ -3039,15 +3170,21 @@ export function initSculpt(opts) {
       nrms = d.nrms0.slice(n - cut - 1).map(q => q.slice());
     } else {
       const tail = d.path0.slice(n - keepN), tailN = d.nrms0.slice(n - keepN);
-      const w = walkOnSurface(p, tail[0], step);
+      const nT = tailN[0] || normalAt(tail[0]);
+      const w = straightTo(p, tail[0], step, normalAt(p), nT);
       const wp = w.pts.slice().reverse(), wn = w.nrms.slice().reverse();
       pts = wp.slice(0, -1).concat(tail);
       nrms = wn.slice(0, -1).concat(tailN);
     }
-    const rs = resamplePath(pts, nrms, step);
-    const pr = projectOnSurface(rs.pts, rs.nrms);
-    rp.path = pr.pts;
-    rp.nrms = pr.nrms;
+    /* неподвижную часть не трогаем вовсе (keep = вес 0), новый хвост держим
+       снаружи кузова — но не привязываем к граням */
+    const keep = new Float64Array(pts.length);
+    if (isEnd) { for (let i = keepN; i < pts.length; i++) keep[i] = 1; }
+    else { for (let i = 0; i < pts.length - keepN; i++) keep[i] = 1; }
+    const cl = freeClamp(pts, nrms, { sMin: d.sMin, keep });
+    const rs = resamplePath(cl.pts, cl.nrms, step);
+    rp.path = rs.pts;
+    rp.nrms = rs.nrms;
     rebuildRope(rp);
     syncInfo(`канат «${rp.name}»: ${isEnd ? 'конец' : 'начало'} сдвинут — ` +
       `длина ${(pathLen(rp.path) / U).toFixed(1)} мм, точек ${rp.path.length}`);
@@ -3058,12 +3195,13 @@ export function initSculpt(opts) {
     ropeEditDrag = null;
     if (!d) return null;
     const rp = d.rp;
-    /* напоследок выравниваем: шаг ровный, путь точно на гранях */
+    /* напоследок выравниваем шаг и ещё раз проверяем, что внутрь кузова
+       ничего не ушло; к граням канат не привязываем */
     const step = Math.max(0.45 * rp.radius, 0.25 * U);
     const rs = resamplePath(rp.path, rp.nrms, step);
-    const pr = projectOnSurface(rs.pts, rs.nrms);
-    rp.path = pr.pts;
-    rp.nrms = pr.nrms;
+    const cl = freeClamp(rs.pts, rs.nrms, { sMin: 0 });
+    rp.path = cl.pts;
+    rp.nrms = cl.nrms;
     rebuildRope(rp);
     syncRopeRow();
     syncInfo(`канат «${rp.name}» поправлен: ${(pathLen(rp.path) / U).toFixed(1)} мм, ` +
@@ -3115,6 +3253,23 @@ export function initSculpt(opts) {
     const t0 = performance.now();
     const R = rp.radius;
     rp.nrms = opts.rawNormals ? rp.nrms : cleanNormals(rp.path, rp.nrms, opts.win || 3, opts.deg || 35);
+    /* канат — самостоятельный объект и может висеть над кузовом: прожигаем по
+       его тени, то есть по ближайшим граням под ним, иначе резать нечего */
+    {
+      const q = surfNear(rp.path, Math.max(8 * R, 2 * U));
+      let minS = Infinity;
+      for (const p of rp.path) { const h = q(p); if (h && h.s < minS) minS = h.s; }
+      /* канат, лежащий на кузове хотя бы одной точкой, режем как нарисован;
+         тень нужна только тому, что висит целиком */
+      const maxS = isFinite(minS) ? minS : 0;
+      if (maxS > 0.3 * R) {
+        const pr = projectOnSurface(rp.path, rp.nrms);
+        rp.path = pr.pts; rp.nrms = pr.nrms; rp.off = 0;
+        rebuildRope(rp);
+        rp.reach = maxS;
+        syncInfo(`канат висел над кузовом на ${(maxS / U).toFixed(2)} мм — прожигаю по его тени на кузове`);
+      }
+    }
     const snap0 = snapshot();
     pushHist(snap0);                  // отмена вернёт и кузов, и канат
     /* «🔥 Прожечь»: канат встраивается в кузов. Кожа внутри следа удаляется
@@ -5283,7 +5438,7 @@ export function initSculpt(opts) {
       'сетка остаётся после штриха. Работают только <b>интерьерные</b> рёбра (ровно две ' +
       'смежные грани), с условием связи и проверкой выворотов — дыр, игл и немногообразных ' +
       'кромок не появляется; кузов вне кисти не меняется. Отменяется <b>Ctrl+Z</b>.',
-    rope: '<b>Проведите по кузову</b> — канат ложится ровно по граням (каждая его ' +
+    rope: '<b>Проведите по кузову</b> — канат ложится по граням (каждая его ' +
       'точка это попадание в треугольник), радиус — ползунок «Толщина». По отпусканию ' +
       'кнопки канат становится <b>отдельным объектом</b> сцены: своя трубка, свой ' +
       'материал, своё имя «Канат N»; кузов при этом не меняется. Кнопка ' +
@@ -5294,10 +5449,13 @@ export function initSculpt(opts) {
       'единицу, каната как объекта сцены не остаётся — кузов и канал в одном ' +
       'меше. Отменяется <b>Ctrl+Z</b> (вернёт и кузов, и канат); ' +
       '«⌫ Убрать» убирает канат, не трогая кузов. ' +
-      '«<b>② По 2 точкам</b>» — канат ставится двумя кликами и прокладывается ' +
-      'по граням между ними. «<b>✥ Правка</b>» — тянете оранжевую ручку на ' +
-      'конце: канат удлиняется или укорачивается; тянете середину: сдвигается ' +
-      'только часть пути, а концы остаются на месте.',
+      '«<b>② По 2 точкам</b>» — канат ставится двумя кликами. «<b>✥ Правка</b>» — ' +
+      'тянете оранжевую ручку на конце: канат удлиняется или укорачивается; ' +
+      'тянете середину: сдвигается только часть пути, а концы остаются на месте. ' +
+      'При правке канат — <b>самостоятельный объект</b>: он идёт за мышью в ' +
+      'плоскости взгляда, ни к каким граням не прибит и в кузов не проваливается ' +
+      '(внутрь его не пускает только проверка «не ниже кожи»). «🔥 Прожечь» у ' +
+      'висящего каната режет по его тени на кузове.',
     point: '<b>Клик или протяжка по кузову</b> — новая точка ровно на существующей ' +
       'грани (грань делится на три, новой поверхности не появляется). Сразу после ' +
       'вставки ближайшие узлы притягиваются к новой точке (перевороты рёбер по ' +
@@ -5701,7 +5859,7 @@ export function initSculpt(opts) {
     if (ropeMoveMode) { rope2Mode = false; ropeEditMode = false; rope2A = null; }
     syncRopeModes();
     syncInfo(ropeMoveMode
-      ? 'канат: тяните по кузову мышью — он останется на гранях (Shift — приподнять/утопить)'
+      ? 'канат: тяните мышью — он едет как отдельный объект и не проваливается в кузов (Shift — приподнять/утопить)'
       : 'канат: снова прокладывается линией по кузову');
   });
   const btn2pt = $('sc-rope-2pt');
@@ -5711,7 +5869,7 @@ export function initSculpt(opts) {
     if (rope2Mode) { ropeMoveMode = false; ropeEditMode = false; rope2A = null; ropePreviewClear(); }
     syncRopeModes();
     syncInfo(rope2Mode
-      ? 'канат по 2 точкам: нажмите начало, затем конец — канат ляжет по граням между ними'
+      ? 'канат по 2 точкам: нажмите начало, затем конец — между ними встанет прямая'
       : 'канат: снова прокладывается линией по кузову');
   });
   const btnPart = $('sc-rope-part');
@@ -6283,12 +6441,12 @@ export function initSculpt(opts) {
       const keepN = Math.max(3, Math.round(n * 0.55));
       if (end) {
         const head = rp.path.slice(0, keepN), headN = rp.nrms.slice(0, keepN);
-        const w = walkOnSurface(head[keepN - 1], p, step);
+        const w = straightTo(head[keepN - 1], p, step, headN[keepN - 1] || normalAt(head[keepN - 1]), normalAt(p));
         rp.path = head.concat(w.pts.slice(1));
         rp.nrms = headN.concat(w.nrms.slice(1));
       } else {
         const tail = rp.path.slice(n - keepN), tailN = rp.nrms.slice(n - keepN);
-        const w = walkOnSurface(p, tail[0], step);
+        const w = straightTo(p, tail[0], step, normalAt(p), tailN[0] || normalAt(tail[0]));
         rp.path = w.pts.slice().reverse().slice(0, -1).concat(tail);
         rp.nrms = w.nrms.slice().reverse().slice(0, -1).concat(tailN);
       }
@@ -6304,15 +6462,17 @@ export function initSculpt(opts) {
       const sGrab = Math.max(0, Math.min(L, u * L));
       const W = Math.min(Math.max(0.2 * L, 3 * rp.radius), 0.45 * L);
       const nrs = rp.nrms.map(q => q.slice());
+      const wts = new Float64Array(rp.path.length);
       const moved = rp.path.map((q, i) => {
         const dist = Math.abs(arc[i] - sGrab);
         if (dist >= W) return q.slice();
         const w = 0.5 * (1 + Math.cos(Math.PI * dist / W));
+        wts[i] = w;
         return [q[0] + d[0] * w, q[1] + d[1] * w, q[2] + d[2] * w];
       });
-      const pr = projectOnSurface(moved, nrs);
-      rp.path = pr.pts;
-      rp.nrms = pr.nrms;
+      const cl = freeClamp(moved, nrs, { sMin: 0, keep: wts });
+      rp.path = cl.pts;
+      rp.nrms = cl.nrms;
       rebuildRope(rp);
       syncRopeRow();
       return { len: pathLen(rp.path), points: rp.path.length };
